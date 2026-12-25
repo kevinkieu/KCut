@@ -23,6 +23,7 @@
 
   let previewFps = $state(0);
   let renderError = $state('');
+  let missingNotice = $state('');
   let activeLayerCount = $state(0);
 
   let rafId = 0;
@@ -295,13 +296,19 @@
     // Bottom-to-top: project.tracks is [V2, V1, A1]; reverse video tracks -> V1 then V2.
     const videoTracks = project.tracks.filter((tr) => tr.kind === 'video').slice().reverse();
     const layers: { clip: Clip; media: MediaAsset }[] = [];
+    let missingName = '';
     for (const track of videoTracks) {
       const clip = P.clipAtTime(project, track.id, t);
       if (!clip) continue;
       const media = P.getMedia(project, clip.mediaId);
       if (!media) continue;
+      if (editor.isMediaMissing(media.id)) {
+        missingName = media.name;
+        continue;
+      }
       layers.push({ clip, media });
     }
+    missingNotice = missingName;
     activeLayerCount = layers.length;
     const activeIds = new Set(layers.map((l) => l.clip.id));
 
@@ -466,6 +473,9 @@
     {#if renderError}
       <div class="preview-error">{renderError}</div>
     {/if}
+    {#if missingNotice}
+      <div class="preview-missing">Thiếu tệp: {missingNotice} — hãy bấm "Gắn lại" trong Thư viện media</div>
+    {/if}
   </div>
   <div class="preview-stats">
     <span>FPS: {previewFps}</span>
@@ -515,6 +525,18 @@
     background: rgba(60, 15, 15, 0.9);
     border: 1px solid #7f1d1d;
     color: #fecaca;
+    font-size: 11px;
+    padding: 6px 8px;
+    border-radius: 4px;
+  }
+  .preview-missing {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    background: rgba(60, 15, 15, 0.92);
+    border: 1px solid #b91c1c;
+    color: #fee2e2;
     font-size: 11px;
     padding: 6px 8px;
     border-radius: 4px;

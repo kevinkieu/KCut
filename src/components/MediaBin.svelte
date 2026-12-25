@@ -63,22 +63,27 @@
     <div class="grid">
       {#each editor.project.media as m (m.id)}
         <div
-          class={'card' + (editor.selectedClip?.mediaId === m.id ? ' selected' : '')}
+          class={'card' + (editor.selectedClip?.mediaId === m.id ? ' selected' : '') + (editor.isMediaMissing(m.id) ? ' missing' : '')}
           draggable="true"
           role="button"
           tabindex="0"
           ondragstart={(e) => onDragStart(e, m.id)}
           ondblclick={() => editor.addMediaToTrack(m.id)}
           onkeydown={(e) => onCardKeydown(e, m.id)}
-          title="Nhấp đúp để thêm vào timeline tại playhead"
+          title={editor.isMediaMissing(m.id) ? 'Thiếu tệp — bấm "Gắn lại" để chọn tệp mới' : 'Nhấp đúp để thêm vào timeline tại playhead'}
         >
           <div class="thumb">
-            {#if editor.thumbs[m.id]}
+            {#if editor.isMediaMissing(m.id)}
+              <span class="placeholder">⚠️</span>
+            {:else if editor.thumbs[m.id]}
               <img src={editor.thumbs[m.id]} alt={m.name} draggable="false" />
             {:else}
               <span class="placeholder">{m.kind === 'video' ? '🎬' : m.kind === 'image' ? '🖼️' : '🎵'}</span>
             {/if}
             <span class="kind-badge">{kindLabel(m.kind)}</span>
+            {#if editor.isMediaMissing(m.id)}
+              <span class="missing-badge">Thiếu file</span>
+            {/if}
             <button
               class="remove-btn"
               title="Xóa media khỏi bin (có thể hoàn tác)"
@@ -96,13 +101,24 @@
               {#if m.hasAudio}
                 <span title="Có âm thanh">🔊</span>
               {/if}
+              {#if editor.isMediaMissing(m.id)}
+                <span class="missing-text">Thiếu file</span>
+              {/if}
             </div>
           </div>
-          <button
-            class="add-btn"
-            title="Thêm vào timeline tại playhead"
-            onclick={(e) => { e.stopPropagation(); editor.addMediaToTrack(m.id); }}
-          >+ Thêm</button>
+          {#if editor.isMediaMissing(m.id)}
+            <button
+              class="relink-btn"
+              title="Chọn tệp thay thế để gắn lại"
+              onclick={(e) => { e.stopPropagation(); void editor.relinkMedia(m.id); }}
+            >Gắn lại</button>
+          {:else}
+            <button
+              class="add-btn"
+              title="Thêm vào timeline tại playhead"
+              onclick={(e) => { e.stopPropagation(); editor.addMediaToTrack(m.id); }}
+            >+ Thêm</button>
+          {/if}
         </div>
       {/each}
     </div>
@@ -180,6 +196,32 @@
     flex-direction: column;
   }
   .card:hover { border-color: #3b82f6; }
+  .card.missing { border-color: #7f2a2a; }
+  .card.missing:hover { border-color: #ef4444; }
+  .missing-badge {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    background: #7f1d1d;
+    border: 1px solid #ef4444;
+    color: #fee2e2;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+  }
+  .missing-text { color: #f87171; }
+  .relink-btn {
+    margin: 2px 8px 8px;
+    font-size: 11px;
+    padding: 4px 6px;
+    text-align: center;
+    background: #3b1d1d;
+    border-color: #b91c1c;
+    color: #fecaca;
+    font-weight: 600;
+  }
+  .relink-btn:hover { background: #4c2323; }
   .card:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }
   .thumb {
     position: relative;

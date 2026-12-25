@@ -12,6 +12,31 @@ export interface ProbeMediaResult {
   thumbnailDataUrl: string;
 }
 
+export interface WaveformPeaks {
+  duration: number;
+  bucketDuration: number;
+  min: number[];
+  max: number[];
+}
+
+export interface TimelineExportProgress {
+  id: string;
+  percent: number;
+  timeSeconds: number;
+  elapsedMs: number;
+  duration: number;
+}
+
+export interface TimelineExportResult {
+  ok: boolean;
+  outputPath?: string;
+  error?: string;
+  stderrTail?: string;
+  cancelled?: boolean;
+  code?: number | null;
+  durationSeconds?: number;
+}
+
 export interface KCutAPI {
   // legacy prototype helpers
   openVideo: () => Promise<string | null>;
@@ -38,6 +63,28 @@ export interface KCutAPI {
   autosaveWrite: (content: string) => Promise<{ path: string; savedAt: number }>;
   autosaveRead: () => Promise<{ content: string; savedAt: number } | null>;
   autosaveClear: () => Promise<void>;
+  // waveform
+  getWaveform: (path: string) => Promise<WaveformPeaks | null>;
+  // media existence / relink
+  checkPaths: (paths: string[]) => Promise<boolean[]>;
+  pickRelinkFile: (req: { name?: string; kind?: string }) => Promise<ProbeMediaResult | null>;
+  resolveRelinks: (req: {
+    projectPath: string;
+    items: { id: string; name: string; path: string }[];
+  }) => Promise<{ id: string; info: ProbeMediaResult }[]>;
+  // timeline export
+  validateExport: (project: unknown) => Promise<{ ok: boolean; errors: string[] }>;
+  pickExportOutput: (req: { projectName: string }) => Promise<string | null>;
+  startTimelineExport: (req: {
+    id: string;
+    project: unknown;
+    preset: '1080p' | '720p';
+    encoder: 'libx264' | 'h264_vaapi';
+    outputPath: string;
+  }) => Promise<TimelineExportResult>;
+  cancelTimelineExport: (id: string) => Promise<{ cancelled: boolean }>;
+  onTimelineExportProgress: (cb: (p: TimelineExportProgress) => void) => () => void;
+  revealExport: (path: string) => Promise<boolean>;
 }
 
 const api: KCutAPI = {
@@ -61,6 +108,20 @@ const api: KCutAPI = {
   autosaveWrite: (content) => ipcRenderer.invoke('autosave:write', content),
   autosaveRead: () => ipcRenderer.invoke('autosave:read'),
   autosaveClear: () => ipcRenderer.invoke('autosave:clear'),
+  getWaveform: (p) => ipcRenderer.invoke('waveform:get', p),
+  checkPaths: (paths) => ipcRenderer.invoke('media:checkPaths', paths),
+  pickRelinkFile: (req) => ipcRenderer.invoke('media:pickRelink', req),
+  resolveRelinks: (req) => ipcRenderer.invoke('project:resolveRelinks', req),
+  validateExport: (project) => ipcRenderer.invoke('export:validate', project),
+  pickExportOutput: (req) => ipcRenderer.invoke('export:pickOutput', req),
+  startTimelineExport: (req) => ipcRenderer.invoke('export:start', req),
+  cancelTimelineExport: (id) => ipcRenderer.invoke('export:cancel', id),
+  onTimelineExportProgress: (cb) => {
+    const h = (_e: any, p: any) => cb(p);
+    ipcRenderer.on('timeline-export:progress', h);
+    return () => ipcRenderer.removeListener('timeline-export:progress', h);
+  },
+  revealExport: (p) => ipcRenderer.invoke('export:reveal', p),
 };
 
 contextBridge.exposeInMainWorld('kcut', api);

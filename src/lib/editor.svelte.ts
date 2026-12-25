@@ -1,6 +1,7 @@
 // Editor state: Svelte 5 runes wrapper around the pure project model + history.
 import * as P from './project';
 import type { Clip, MediaAsset, OpResult, Project, Track } from './project';
+import type { ProbeMediaResult, WaveformPeaks } from '../global';
 
 const EPS = 1e-6;
 const HISTORY_LIMIT = 100;
@@ -19,6 +20,10 @@ export class Editor {
   autosaveStatus = $state('');
   thumbs = $state<Record<string, string>>({});
   revision = $state(0);
+  missingIds = $state<Record<string, boolean>>({});
+  waveforms = $state<Record<string, WaveformPeaks | null>>({});
+
+  private waveformPending = new Map<string, Promise<WaveformPeaks | null>>();
 
   private gestureSnapshot: string | null = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -107,6 +112,7 @@ export class Editor {
       }
       this.playhead = Math.min(this.playhead, P.projectDuration(restored));
       this.toast('Đã hoàn tác');
+      void this.refreshMissingMedia();
     } catch (err) {
       this.toast(`Không thể hoàn tác: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -136,6 +142,7 @@ export class Editor {
       }
       this.playhead = Math.min(this.playhead, P.projectDuration(restored));
       this.toast('Đã làm lại');
+      void this.refreshMissingMedia();
     } catch (err) {
       this.toast(`Không thể làm lại: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -168,7 +175,155 @@ export class Editor {
     this.dirty = dirty;
     this.past = [];
     this.future = [];
+    this.missingIds = {};
+    this.waveforms = {};
+    this.waveformPending.clear();
     void this.refreshThumbnails();
+  }
+
+  // ----- media presence / relink / waveforms -----
+
+  isMediaMissing(mediaId: string): boolean {
+    return Boolean(this.missingIds[mediaId]);
+  }
+
+  async refreshMissingMedia(): Promise<Record<string, boolean>> {
+    const captured = this.project.media.map((m) => ({ id: m.id, path: m.path }));
+    if (!captured.length) {
+      if (Object.keys(this.missingIds).length) this.missingIds = {};
+      return {};
+    }
+    let present: boolean[] = [];
+    try {
+      present = await window.kcut.checkPaths(captured.map((m) => m.path));
+    } catch {
+      return this.missingIds;
+    }
+    const next: Record<string, boolean> = {};
+    for (let i = 0; i < captured.length; i++) {
+      const cur = P.getMedia(this.project, captured[i].id);
+      if (cur && cur.path === captured[i].path && present[i] === false) {
+        next[captured[i].id] = true;
+      }
+    }
+    this.missingIds = next;
+    return next;
+  }
+
+  private async autoRelinkFromFolder(projectPath: string): Promise<number> {
+    const missing = this.project.media.filter((m) => this.missingIds[m.id]);
+    if (!missing.length) return 0;
+    let found: { id: string; info: ProbeMediaResult }[] = [];
+    try {
+      found = await window.kcut.resolveRelinks({
+        projectPath,
+        items: missing.map((m) => ({ id: m.id, name: m.name, path: m.path })),
+      });
+    } catch {
+      return 0;
+    }
+    let applied = 0;
+    for (const item of found) {
+      const res = P.relinkMedia(this.project, item.id, {
+        path: item.info.path,
+        name: item.info.name,
+        kind: item.info.kind,
+        duration: item.info.duration,
+        width: item.info.width,
+        height: item.info.height,
+        hasAudio: item.info.hasAudio,
+        thumbnailPath: item.info.thumbnailPath || undefined,
+      });
+      if (!res.ok) continue;
+      this.project = res.project;
+      this.revision += 1;
+      this.dirty = true;
+      applied += 1;
+      if (item.info.thumbnailDataUrl) {
+        this.thumbs = { ...this.thumbs, [item.id]: item.info.thumbnailDataUrl };
+      }
+    }
+    if (applied > 0) {
+      this.toast(`Đã tự động gắn lại ${applied} tệp media theo tên trong thư mục dự án`);
+      await this.refreshMissingMedia();
+    }
+    return applied;
+  }
+
+  async relinkMedia(mediaId: string): Promise<boolean> {
+    const media = P.getMedia(this.project, mediaId);
+    if (!media) {
+      this.toast('Không tìm thấy media để gắn lại');
+      return false;
+    }
+    let info: ProbeMediaResult | null = null;
+    try {
+      info = await window.kcut.pickRelinkFile({ name: media.name, kind: media.kind });
+    } catch (err) {
+      this.toast(`Không đọc được tệp: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+    if (!info) return false;
+    const res = P.relinkMedia(this.project, mediaId, {
+      path: info.path,
+      name: info.name,
+      kind: info.kind,
+      duration: info.duration,
+      width: info.width,
+      height: info.height,
+      hasAudio: info.hasAudio,
+      thumbnailPath: info.thumbnailPath || undefined,
+    });
+    if (!res.ok) {
+      this.toast(res.error ?? 'Không thể gắn lại media');
+      return false;
+    }
+    this.applyResult(res);
+    const nextMissing = { ...this.missingIds };
+    delete nextMissing[mediaId];
+    this.missingIds = nextMissing;
+    if (info.thumbnailDataUrl) {
+      this.thumbs = { ...this.thumbs, [mediaId]: info.thumbnailDataUrl };
+    } else {
+      const thumbs = { ...this.thumbs };
+      delete thumbs[mediaId];
+      this.thumbs = thumbs;
+    }
+    const waves = { ...this.waveforms };
+    delete waves[mediaId];
+    this.waveforms = waves;
+    this.waveformPending.delete(mediaId);
+    this.toast(`Đã gắn lại: ${info.name}`);
+    return true;
+  }
+
+  async loadWaveform(media: MediaAsset): Promise<WaveformPeaks | null> {
+    if (!media || media.kind === 'image' || !media.hasAudio) return null;
+    if (media.id in this.waveforms) return this.waveforms[media.id];
+    if (this.missingIds[media.id]) return null;
+    let pending = this.waveformPending.get(media.id);
+    if (!pending) {
+      const mediaPath = media.path;
+      pending = window.kcut
+        .getWaveform(mediaPath)
+        .then((peaks) => {
+          const normalized = peaks && Array.isArray(peaks.min) && peaks.min.length > 0 ? peaks : null;
+          const cur = P.getMedia(this.project, media.id);
+          if (cur && cur.path === mediaPath) {
+            this.waveforms = { ...this.waveforms, [media.id]: normalized };
+          }
+          return normalized;
+        })
+        .catch(() => {
+          this.waveforms = { ...this.waveforms, [media.id]: null };
+          return null;
+        })
+        .finally(() => {
+          this.waveformPending.delete(media.id);
+        });
+      this.waveformPending.set(media.id, pending);
+    }
+    return await pending;
   }
 
   async refreshThumbnails(): Promise<void> {
@@ -206,7 +361,16 @@ export class Editor {
       const parsed = P.deserializeProject(res.content);
       this.loadProject(parsed, res.path, false);
       try { await window.kcut.autosaveClear(); } catch {}
-      this.toast(`Đã mở: ${res.path}`);
+      await this.refreshMissingMedia();
+      const missingCount = Object.keys(this.missingIds).length;
+      const relinked = await this.autoRelinkFromFolder(res.path);
+      if (relinked > 0) {
+        // Toast already set by autoRelinkFromFolder.
+      } else if (missingCount > 0) {
+        this.toast(`Đã mở dự án nhưng thiếu ${missingCount} tệp media — hãy bấm "Gắn lại" trong Thư viện media`);
+      } else {
+        this.toast(`Đã mở: ${res.path}`);
+      }
       return true;
     } catch (err) {
       this.toast(`Tệp dự án không hợp lệ: ${err instanceof Error ? err.message : String(err)}`);
@@ -218,6 +382,7 @@ export class Editor {
     try {
       const parsed = P.deserializeProject(content);
       this.loadProject(parsed, null, true);
+      void this.refreshMissingMedia();
       this.toast('Đã khôi phục bản tự động lưu');
       return true;
     } catch (err) {
@@ -304,6 +469,11 @@ export class Editor {
     this.applyProject(next);
     if (this.selectedClipId && !P.getClip(this.project, this.selectedClipId)) {
       this.selectedClipId = null;
+    }
+    if (this.missingIds[mediaId]) {
+      const nextMissing = { ...this.missingIds };
+      delete nextMissing[mediaId];
+      this.missingIds = nextMissing;
     }
     this.toast('Đã xóa media khỏi bin (Ctrl+Z để hoàn tác)');
   }

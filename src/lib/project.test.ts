@@ -14,6 +14,7 @@ import {
   hasOverlap,
   moveClip,
   projectDuration,
+  relinkMedia,
   removeMedia,
   serializeProject,
   setClipSourceRange,
@@ -351,6 +352,53 @@ describe('helpers', () => {
     expect(c.x).toBe(10);
     expect(c.y).toBe(-20);
     expect(updateClip(p, 'missing', { volume: 0.5 }).ok).toBe(false);
+  });
+});
+
+describe('relinkMedia', () => {
+  it('updates path/metadata and clamps clips to the new duration', () => {
+    let p = withClip(baseProject(), makeClip({ start: 0, duration: 8, sourceIn: 1, sourceOut: 9 }));
+    const r = relinkMedia(p, 'm-video', {
+      path: '/moved/video.mp4',
+      name: 'video.mp4',
+      duration: 4,
+      width: 1280,
+      height: 720,
+      hasAudio: false,
+      thumbnailPath: '/tmp/thumb.jpg',
+    });
+    expect(r.ok).toBe(true);
+    const m = r.project.media.find((x) => x.id === 'm-video')!;
+    expect(m.path).toBe('/moved/video.mp4');
+    expect(m.duration).toBe(4);
+    expect(m.width).toBe(1280);
+    expect(m.hasAudio).toBe(false);
+    expect(m.thumbnailPath).toBe('/tmp/thumb.jpg');
+    const c = getClip(r.project, 'c1')!;
+    expect(c.sourceIn).toBe(1);
+    expect(c.duration).toBeCloseTo(3);
+    expect(c.sourceOut).toBeCloseTo(4);
+  });
+
+  it('rejects incompatible media kind for a track and missing media', () => {
+    const p = withClip(baseProject(), makeClip());
+    const bad = relinkMedia(p, 'm-video', {
+      path: '/tmp/audio.wav',
+      kind: 'audio',
+      duration: 10,
+      width: 0,
+      height: 0,
+      hasAudio: true,
+    });
+    expect(bad.ok).toBe(false);
+    expect(bad.project).toBe(p);
+    expect(relinkMedia(p, 'missing', {
+      path: '/tmp/x.mp4',
+      duration: 5,
+      width: 100,
+      height: 100,
+      hasAudio: false,
+    }).ok).toBe(false);
   });
 });
 

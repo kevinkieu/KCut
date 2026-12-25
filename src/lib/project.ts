@@ -587,6 +587,78 @@ export function updateClip(
   return ok(touch({ ...project, clips }), clipId);
 }
 
+export interface RelinkMediaInfo {
+  path: string;
+  name?: string;
+  kind?: MediaKind;
+  duration: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+  thumbnailPath?: string;
+}
+
+/**
+ * Re-links a media asset to a new file, updating path and probed metadata.
+ * Clips referencing the asset are clamped to the new duration so the project
+ * stays valid. Returns a failed result if the new media is incompatible with
+ * any track that holds its clips.
+ */
+export function relinkMedia(project: Project, mediaId: string, info: RelinkMediaInfo): OpResult {
+  const media = getMedia(project, mediaId);
+  if (!media) return fail(project, 'Không tìm thấy media để gắn lại');
+  if (!info || typeof info.path !== 'string' || !info.path) {
+    return fail(project, 'Đường dẫn tệp mới không hợp lệ');
+  }
+  const kind: MediaKind = info.kind ?? media.kind;
+  if (kind !== 'video' && kind !== 'image' && kind !== 'audio') {
+    return fail(project, 'Loại media mới không hợp lệ');
+  }
+  if (!isFiniteNumber(info.duration) || info.duration < MIN_CLIP_DURATION) {
+    return fail(project, 'Tệp media quá ngắn hoặc không có thời lượng');
+  }
+  const maxSourceIn = Math.max(0, info.duration - MIN_CLIP_DURATION);
+  for (const clip of project.clips) {
+    if (clip.mediaId !== mediaId) continue;
+    const track = getTrack(project, clip.trackId);
+    if (!track) return fail(project, 'Clip tham chiếu track không tồn tại');
+    if (!trackAcceptsMedia(track, { kind })) {
+      return fail(project, `Tệp mới không tương thích với track ${track.name}`);
+    }
+  }
+
+  const updatedMedia: MediaAsset = {
+    id: media.id,
+    path: info.path,
+    name: info.name || media.name,
+    kind,
+    duration: info.duration,
+    width: kind === 'audio' ? 0 : Math.max(0, Number.isFinite(info.width) ? info.width : 0),
+    height: kind === 'audio' ? 0 : Math.max(0, Number.isFinite(info.height) ? info.height : 0),
+    hasAudio: Boolean(info.hasAudio),
+    ...(info.thumbnailPath ? { thumbnailPath: info.thumbnailPath } : {}),
+  };
+
+  const clips = project.clips.map((clip) => {
+    if (clip.mediaId !== mediaId) return clip;
+    const sourceIn = Math.min(Math.max(0, clip.sourceIn), maxSourceIn);
+    const duration = Math.max(MIN_CLIP_DURATION, Math.min(clip.duration, info.duration - sourceIn));
+    return {
+      ...clip,
+      sourceIn,
+      duration,
+      sourceOut: sourceIn + duration,
+    };
+  });
+
+  const next: Project = {
+    ...project,
+    media: project.media.map((m) => (m.id === mediaId ? updatedMedia : m)),
+    clips,
+  };
+  return ok(touch(next), mediaId);
+}
+
 // ---------------------------------------------------------------------------
 // Serialization / validation
 // ---------------------------------------------------------------------------

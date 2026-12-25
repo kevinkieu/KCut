@@ -6,7 +6,7 @@
   import Preview from './components/Preview.svelte';
   import Inspector from './components/Inspector.svelte';
   import Timeline from './components/Timeline.svelte';
-  import PrototypeExport from './components/PrototypeExport.svelte';
+  import ExportPanel from './components/ExportPanel.svelte';
 
   const editor = new Editor();
 
@@ -205,7 +205,7 @@
       <div class="inspector-wrap">
         <Inspector {editor} />
       </div>
-      <PrototypeExport />
+      <ExportPanel {editor} />
     </aside>
   </div>
 

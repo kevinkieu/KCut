@@ -4,6 +4,7 @@
   import * as P from '../lib/project';
   import type { Clip, MediaAsset, Track } from '../lib/project';
   import { formatDuration, formatTime, trackRoleLabel } from '../lib/format';
+  import ClipWaveform from './ClipWaveform.svelte';
 
   let { editor }: { editor: Editor } = $props();
 
@@ -358,12 +359,12 @@
             >
               {#each clipRowsByTrack[track.id] ?? [] as row (row.clip.id)}
                 <div
-                  class={'clip kind-' + (row.media?.kind ?? 'video') + (editor.selectedClipId === row.clip.id ? ' selected' : '') + (track.locked ? ' locked' : '')}
+                  class={'clip kind-' + (row.media?.kind ?? 'video') + (editor.selectedClipId === row.clip.id ? ' selected' : '') + (track.locked ? ' locked' : '') + (editor.isMediaMissing(row.clip.mediaId) ? ' missing' : '')}
                   role="button"
                   tabindex="0"
-                  aria-label="{row.media?.name ?? 'Clip'} {formatDuration(row.clip.duration)}"
+                  aria-label="{row.media?.name ?? 'Clip'} {formatDuration(row.clip.duration)}{editor.isMediaMissing(row.clip.mediaId) ? ' — thiếu tệp' : ''}"
                   style="left:{row.clip.start * editor.zoom}px; width:{Math.max(4, row.clip.duration * editor.zoom)}px"
-                  title="{row.media?.name ?? 'Clip'} · {formatDuration(row.clip.duration)}"
+                  title="{row.media?.name ?? 'Clip'} · {formatDuration(row.clip.duration)}{editor.isMediaMissing(row.clip.mediaId) ? ' · Thiếu tệp — hãy gắn lại trong Thư viện media' : ''}"
                   onpointerdown={(e) => onClipPointerDown(e, row.clip)}
                   onkeydown={(e) => {
                     if (e.key === 'Enter') {
@@ -373,6 +374,9 @@
                     }
                   }}
                 >
+                  {#if row.media && row.media.kind !== 'image' && row.media.hasAudio && !editor.isMediaMissing(row.clip.mediaId)}
+                    <ClipWaveform {editor} media={row.media} clip={row.clip} />
+                  {/if}
                   <div
                     class="trim-handle left"
                     role="separator"
@@ -382,6 +386,9 @@
                     onpointerdown={(e) => onHandleDown(e, row.clip, 'trim-l')}
                   ></div>
                   <div class="clip-label">
+                    {#if editor.isMediaMissing(row.clip.mediaId)}
+                      <span class="missing-pill">Thiếu file</span>
+                    {/if}
                     <span class="clip-name">{row.media?.name ?? '?'}</span>
                     <span class="clip-dur">{formatDuration(row.clip.duration)}</span>
                   </div>
@@ -577,6 +584,24 @@
   .clip.kind-video { background: linear-gradient(180deg, #2b5d9e, #1e4478); }
   .clip.kind-image { background: linear-gradient(180deg, #6b4a9c, #4c3372); }
   .clip.kind-audio { background: linear-gradient(180deg, #1f7a5c, #155b43); }
+  .clip.missing {
+    background: repeating-linear-gradient(135deg, #4a1a1a 0 8px, #2a1212 8px 16px);
+    border-color: #ef4444;
+  }
+  .clip.missing.selected {
+    border-color: #fca5a5;
+    box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.55), 0 2px 5px rgba(0, 0, 0, 0.5);
+  }
+  .missing-pill {
+    flex: 0 0 auto;
+    font-size: 9px;
+    font-weight: 700;
+    color: #fee2e2;
+    background: #b91c1c;
+    border-radius: 3px;
+    padding: 1px 4px;
+    white-space: nowrap;
+  }
   .clip.selected {
     border-color: #7dd3fc;
     box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.55), 0 2px 5px rgba(0, 0, 0, 0.5);
@@ -594,6 +619,8 @@
     pointer-events: none;
     font-size: 11px;
     color: #f0f6ff;
+    position: relative;
+    z-index: 1;
   }
   .clip-name {
     overflow: hidden;

@@ -1,5 +1,5 @@
-import { app, BrowserWindow, ipcMain, dialog } from 'electron';
-import { spawn } from 'node:child_process';
+import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -11,6 +11,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { deserializeProject, projectDuration, type Project } from '../src/lib/project';
+import {
+  buildFfmpegArgs,
+  validateTimelineExport,
+  type ExportEncoder,
+  type ExportPreset,
+} from './exportGraph';
 
 const isDev = process.env.KCUT_DEV === '1';
 const FFMPEG = process.env.KCUT_FFMPEG || path.join(process.env.HOME || '', '.local', 'bin', 'ffmpeg');
@@ -145,6 +152,208 @@ async function probeMediaFile(filePath: string): Promise<ProbeResult> {
     thumbnailPath,
     thumbnailDataUrl,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Waveform peaks (FFmpeg decode -> mono 8 kHz f32le -> min/max buckets)
+// ---------------------------------------------------------------------------
+
+export interface WaveformPeaks {
+  duration: number;
+  bucketDuration: number;
+  min: number[];
+  max: number[];
+}
+
+const WAVEFORM_SAMPLE_RATE = 8000;
+const WAVEFORM_BUCKET_SAMPLES = 400; // 0.05s per bucket
+const WAVEFORM_MAX_BUCKETS = 4000;
+
+function waveformsDir() {
+  return path.join(app.getPath('userData'), 'waveforms');
+}
+
+function waveformsLookupPath(filePath: string) {
+  const st = statSync(filePath);
+  const hash = createHash('sha1')
+    .update(`waveform:${filePath}:${st.size}:${st.mtimeMs}`)
+    .digest('hex')
+    .slice(0, 24);
+  return path.join(waveformsDir(), `${hash}.json`);
+}
+
+async function computeWaveform(filePath: string): Promise<WaveformPeaks | null> {
+  if (!filePath || typeof filePath !== 'string' || !existsSync(filePath)) return null;
+  let cachePath: string;
+  try {
+    cachePath = waveformsLookupPath(filePath);
+    if (existsSync(cachePath)) {
+      const cached = JSON.parse(readFileSync(cachePath, 'utf8'));
+      if (
+        cached &&
+        typeof cached.duration === 'number' &&
+        typeof cached.bucketDuration === 'number' &&
+        cached.bucketDuration > 0 &&
+        Array.isArray(cached.min) &&
+        Array.isArray(cached.max) &&
+        cached.min.length === cached.max.length
+      ) {
+        return {
+          duration: cached.duration,
+          bucketDuration: cached.bucketDuration,
+          min: cached.min,
+          max: cached.max,
+        };
+      }
+    }
+  } catch {
+    // Corrupt cache: recompute below.
+  }
+
+  const result = await new Promise<{ min: number[]; max: number[]; samples: number } | null>(
+    (resolve) => {
+      let proc: ChildProcess;
+      try {
+        proc = spawn(
+          FFMPEG,
+          ['-v', 'error', '-i', filePath, '-vn', '-ac', '1', '-ar', String(WAVEFORM_SAMPLE_RATE), '-f', 'f32le', 'pipe:1'],
+          { stdio: ['ignore', 'pipe', 'pipe'], env: process.env },
+        );
+      } catch {
+        resolve(null);
+        return;
+      }
+      const mins: number[] = [];
+      const maxs: number[] = [];
+      let carry: Buffer = Buffer.alloc(0);
+      let totalSamples = 0;
+      let bucketPos = 0;
+      let bucketMin = Infinity;
+      let bucketMax = -Infinity;
+      let done = false;
+      const finish = (value: { min: number[]; max: number[]; samples: number } | null) => {
+        if (done) return;
+        done = true;
+        resolve(value);
+      };
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+        const usable = buf.length - (buf.length % 4);
+        carry = usable < buf.length ? Buffer.from(buf.subarray(usable)) : Buffer.alloc(0);
+        for (let off = 0; off < usable; off += 4) {
+          const v = buf.readFloatLE(off);
+          if (!Number.isFinite(v)) continue;
+          const clamped = Math.max(-1, Math.min(1, v));
+          if (clamped < bucketMin) bucketMin = clamped;
+          if (clamped > bucketMax) bucketMax = clamped;
+          bucketPos += 1;
+          totalSamples += 1;
+          if (bucketPos >= WAVEFORM_BUCKET_SAMPLES) {
+            mins.push(bucketMin);
+            maxs.push(bucketMax);
+            bucketPos = 0;
+            bucketMin = Infinity;
+            bucketMax = -Infinity;
+          }
+        }
+      });
+      proc.stderr?.on('data', () => {});
+      proc.on('error', () => finish(null));
+      proc.on('close', (code) => {
+        if (bucketPos > 0 && bucketMax >= bucketMin) {
+          mins.push(bucketMin);
+          maxs.push(bucketMax);
+        }
+        if ((code !== 0 && mins.length === 0) || totalSamples === 0) {
+          finish(null);
+          return;
+        }
+        finish({ min: mins, max: maxs, samples: totalSamples });
+      });
+    },
+  );
+
+  if (!result || result.min.length === 0) return null;
+
+  let min = result.min;
+  let max = result.max;
+  let bucketDuration = WAVEFORM_BUCKET_SAMPLES / WAVEFORM_SAMPLE_RATE;
+  if (min.length > WAVEFORM_MAX_BUCKETS) {
+    const factor = Math.ceil(min.length / WAVEFORM_MAX_BUCKETS);
+    const newMin: number[] = [];
+    const newMax: number[] = [];
+    for (let i = 0; i < min.length; i += factor) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let j = i; j < Math.min(min.length, i + factor); j++) {
+        if (min[j] < lo) lo = min[j];
+        if (max[j] > hi) hi = max[j];
+      }
+      newMin.push(Number(lo.toFixed(4)));
+      newMax.push(Number(hi.toFixed(4)));
+    }
+    min = newMin;
+    max = newMax;
+    bucketDuration *= factor;
+  } else {
+    min = min.map((v) => Number(v.toFixed(4)));
+    max = max.map((v) => Number(v.toFixed(4)));
+  }
+
+  const peaks: WaveformPeaks = {
+    duration: result.samples / WAVEFORM_SAMPLE_RATE,
+    bucketDuration,
+    min,
+    max,
+  };
+  try {
+    mkdirSync(waveformsDir(), { recursive: true });
+    writeFileSync(cachePath!, JSON.stringify(peaks), 'utf8');
+  } catch {
+    // Cache is best effort.
+  }
+  return peaks;
+}
+
+// ---------------------------------------------------------------------------
+// Timeline export helpers
+// ---------------------------------------------------------------------------
+
+interface ActiveExport {
+  proc: ChildProcess;
+  cancelled: boolean;
+  exited: boolean;
+}
+
+const activeExports = new Map<string, ActiveExport>();
+
+function parseProject(raw: unknown): Project {
+  return deserializeProject(raw);
+}
+
+function validateExportRequest(rawProject: unknown): { project: Project | null; errors: string[] } {
+  let project: Project;
+  try {
+    project = parseProject(rawProject);
+  } catch (err) {
+    return { project: null, errors: [`Dự án không hợp lệ: ${err instanceof Error ? err.message : String(err)}`] };
+  }
+  const errors = validateTimelineExport(project, (p) => existsSync(p));
+  return { project, errors };
+}
+
+function safeFileName(name: string): string {
+  const cleaned = String(name || 'project')
+    .replace(/[^\p{L}\p{N}\-_ ]+/gu, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || 'project';
+}
+
+function removeFileQuietly(filePath: string) {
+  try {
+    if (filePath && existsSync(filePath)) unlinkSync(filePath);
+  } catch {}
 }
 
 function autosavePath() {
@@ -360,4 +569,261 @@ ipcMain.handle('export:run', async (event, req: any) => {
     });
     proc.on('error', (e) => resolve({ ok: false, outputPath, stderrTail: String(e) }));
   });
+});
+
+// ---------------------------------------------------------------------------
+// Slice 1B IPC: waveform, media existence/relink, timeline export
+// ---------------------------------------------------------------------------
+
+ipcMain.handle('waveform:get', async (_e, filePath: string) => {
+  try {
+    return await computeWaveform(String(filePath ?? ''));
+  } catch {
+    return null;
+  }
+});
+
+ipcMain.handle('media:checkPaths', async (_e, paths: unknown) => {
+  if (!Array.isArray(paths)) return [];
+  return paths.map((p) => typeof p === 'string' && p.length > 0 && existsSync(p));
+});
+
+ipcMain.handle('media:pickRelink', async (_e, req: any) => {
+  const kind = req?.kind;
+  const title = req?.name ? `Gắn lại tệp cho "${req.name}"` : 'Gắn lại tệp media';
+  const filters =
+    kind === 'video'
+      ? [{ name: 'Video', extensions: ['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v'] }]
+      : kind === 'image'
+        ? [{ name: 'Hình ảnh', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'avif'] }]
+        : kind === 'audio'
+          ? [{ name: 'Âm thanh', extensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus'] }]
+          : [{ name: 'Tất cả media', extensions: MEDIA_EXTENSIONS }];
+  const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+  const res = await dialog.showOpenDialog(win, {
+    title,
+    properties: ['openFile'],
+    filters,
+  });
+  if (res.canceled || !res.filePaths.length) return null;
+  return await probeMediaFile(res.filePaths[0]);
+});
+
+ipcMain.handle('project:resolveRelinks', async (_e, req: any) => {
+  const projectPath = typeof req?.projectPath === 'string' ? req.projectPath : '';
+  const items = Array.isArray(req?.items) ? req.items : [];
+  if (!projectPath || !items.length) return [];
+  const folder = path.dirname(projectPath);
+  const out: { id: string; info: ProbeResult }[] = [];
+  for (const item of items) {
+    const id = typeof item?.id === 'string' ? item.id : '';
+    const fileName = typeof item?.name === 'string' && item.name ? item.name : path.basename(String(item?.path || ''));
+    if (!id || !fileName) continue;
+    const candidate = path.join(folder, fileName);
+    if (!existsSync(candidate)) continue;
+    try {
+      const info = await probeMediaFile(candidate);
+      out.push({ id, info });
+    } catch {
+      // Auto-relink is best effort per item.
+    }
+  }
+  return out;
+});
+
+ipcMain.handle('export:validate', async (_e, rawProject: unknown) => {
+  const { errors } = validateExportRequest(rawProject);
+  return { ok: errors.length === 0, errors };
+});
+
+ipcMain.handle('export:pickOutput', async (_e, req: any) => {
+  let dir = '';
+  try {
+    dir = app.getPath('videos');
+  } catch {
+    dir = path.join(process.env.HOME || '', 'Videos');
+  }
+  const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+  const res = await dialog.showSaveDialog(win, {
+    title: 'Chọn nơi lưu video xuất',
+    defaultPath: path.join(dir, `${safeFileName(req?.projectName || 'project')}.mp4`),
+    filters: [{ name: 'Video MP4', extensions: ['mp4'] }],
+  });
+  if (res.canceled || !res.filePath) return null;
+  return res.filePath;
+});
+
+ipcMain.handle('export:start', async (event, req: any) => {
+  const id = typeof req?.id === 'string' && req.id ? req.id : `exp-${Date.now()}`;
+  const outputPath = typeof req?.outputPath === 'string' ? req.outputPath : '';
+  if (!outputPath) {
+    return { ok: false, error: 'Chưa chọn đường dẫn xuất video.' };
+  }
+  const preset = req?.preset as ExportPreset;
+  if (preset !== '1080p' && preset !== '720p') {
+    return { ok: false, error: 'Preset xuất không hợp lệ.' };
+  }
+  const encoder = req?.encoder as ExportEncoder;
+  if (encoder !== 'libx264' && encoder !== 'h264_vaapi') {
+    return { ok: false, error: 'Bộ mã hóa không hợp lệ.' };
+  }
+  const { project, errors } = validateExportRequest(req?.project);
+  if (!project || errors.length > 0) {
+    return { ok: false, error: errors.join(' ') || 'Dự án không hợp lệ.' };
+  }
+  if (activeExports.has(id)) {
+    return { ok: false, error: 'Đang có phiên xuất trùng id.' };
+  }
+  let args: string[];
+  try {
+    args = buildFfmpegArgs(project, { preset, encoder }, outputPath);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  args.splice(1, 0, '-progress', 'pipe:1', '-nostats');
+  try {
+    mkdirSync(path.dirname(outputPath), { recursive: true });
+  } catch {}
+  const totalDuration = projectDuration(project);
+  const startedAt = Date.now();
+  const env = ffmpegEnv();
+
+  return await new Promise((resolve) => {
+    let proc: ChildProcess;
+    try {
+      proc = spawn(FFMPEG, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
+    } catch (err) {
+      resolve({ ok: false, error: `Không chạy được FFmpeg: ${err instanceof Error ? err.message : String(err)}`, outputPath });
+      return;
+    }
+    const entry: ActiveExport = { proc, cancelled: false, exited: false };
+    activeExports.set(id, entry);
+
+    let stderr = '';
+    let stdoutBuf = '';
+    let currentTime = 0;
+    let finished = false;
+
+    const sendProgress = () => {
+      const elapsedMs = Date.now() - startedAt;
+      const percent = totalDuration > 0 ? Math.max(0, Math.min(100, (currentTime / totalDuration) * 100)) : 0;
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('timeline-export:progress', {
+          id,
+          percent,
+          timeSeconds: currentTime,
+          elapsedMs,
+          duration: totalDuration,
+        });
+      }
+    };
+
+    proc.stdout?.on('data', (d) => {
+      stdoutBuf += d.toString();
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line.startsWith('out_time_us=')) {
+          const v = Number(line.slice('out_time_us='.length));
+          if (Number.isFinite(v) && v >= 0) currentTime = v / 1_000_000;
+        } else if (line.startsWith('out_time_ms=')) {
+          const v = Number(line.slice('out_time_ms='.length));
+          if (Number.isFinite(v) && v >= 0) currentTime = v / 1_000_000;
+        } else if (line.startsWith('progress=')) {
+          if (line === 'progress=end') currentTime = totalDuration;
+          sendProgress();
+        }
+      }
+    });
+    proc.stderr?.on('data', (d) => {
+      stderr = (stderr + d.toString()).slice(-12000);
+    });
+
+    const finish = (result: any) => {
+      if (finished) return;
+      finished = true;
+      entry.exited = true;
+      activeExports.delete(id);
+      resolve(result);
+    };
+
+    proc.on('close', (code) => {
+      if (entry.cancelled) {
+        removeFileQuietly(outputPath);
+        finish({
+          ok: false,
+          cancelled: true,
+          outputPath,
+          error: 'Đã hủy xuất video.',
+        });
+        return;
+      }
+      const tail = stderr.split('\n').slice(-25).join('\n');
+      if (code === 0 && existsSync(outputPath)) {
+        sendProgress();
+        finish({ ok: true, outputPath, durationSeconds: totalDuration });
+      } else {
+        removeFileQuietly(outputPath);
+        finish({
+          ok: false,
+          outputPath,
+          code,
+          error: `Xuất video thất bại (mã ${code ?? '?'}).`,
+          stderrTail: tail,
+        });
+      }
+    });
+    proc.on('error', (err) => {
+      removeFileQuietly(outputPath);
+      finish({
+        ok: false,
+        outputPath,
+        error: `Không chạy được FFmpeg: ${err.message}`,
+        stderrTail: stderr.split('\n').slice(-25).join('\n'),
+      });
+    });
+  });
+});
+
+ipcMain.handle('export:cancel', async (_e, id: string) => {
+  const entry = activeExports.get(String(id ?? ''));
+  if (!entry) return { cancelled: false };
+  entry.cancelled = true;
+  try {
+    entry.proc.kill('SIGTERM');
+  } catch {}
+  const timer = setTimeout(() => {
+    if (!entry.exited) {
+      try {
+        entry.proc.kill('SIGKILL');
+      } catch {}
+    }
+  }, 1500);
+  if (typeof timer.unref === 'function') timer.unref();
+  return { cancelled: true };
+});
+
+ipcMain.handle('export:reveal', async (_e, filePath: string) => {
+  const target = String(filePath ?? '');
+  if (!target) return false;
+  try {
+    if (existsSync(target)) {
+      shell.showItemInFolder(target);
+      return true;
+    }
+    const res = await shell.openPath(path.dirname(target));
+    return res === '';
+  } catch {
+    return false;
+  }
+});
+
+app.on('before-quit', () => {
+  for (const entry of activeExports.values()) {
+    try {
+      entry.cancelled = true;
+      entry.proc.kill('SIGKILL');
+    } catch {}
+  }
+  activeExports.clear();
 });

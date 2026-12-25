@@ -10,6 +10,31 @@ export interface ProbeMediaResult {
   thumbnailDataUrl: string;
 }
 
+export interface WaveformPeaks {
+  duration: number;
+  bucketDuration: number;
+  min: number[];
+  max: number[];
+}
+
+export interface TimelineExportProgress {
+  id: string;
+  percent: number;
+  timeSeconds: number;
+  elapsedMs: number;
+  duration: number;
+}
+
+export interface TimelineExportResult {
+  ok: boolean;
+  outputPath?: string;
+  error?: string;
+  stderrTail?: string;
+  cancelled?: boolean;
+  code?: number | null;
+  durationSeconds?: number;
+}
+
 export interface KCutAPI {
   openVideo: () => Promise<string | null>;
   readFile: (path: string) => Promise<ArrayBuffer>;
@@ -32,6 +57,25 @@ export interface KCutAPI {
   autosaveWrite: (content: string) => Promise<{ path: string; savedAt: number }>;
   autosaveRead: () => Promise<{ content: string; savedAt: number } | null>;
   autosaveClear: () => Promise<void>;
+  getWaveform: (path: string) => Promise<WaveformPeaks | null>;
+  checkPaths: (paths: string[]) => Promise<boolean[]>;
+  pickRelinkFile: (req: { name?: string; kind?: string }) => Promise<ProbeMediaResult | null>;
+  resolveRelinks: (req: {
+    projectPath: string;
+    items: { id: string; name: string; path: string }[];
+  }) => Promise<{ id: string; info: ProbeMediaResult }[]>;
+  validateExport: (project: unknown) => Promise<{ ok: boolean; errors: string[] }>;
+  pickExportOutput: (req: { projectName: string }) => Promise<string | null>;
+  startTimelineExport: (req: {
+    id: string;
+    project: unknown;
+    preset: '1080p' | '720p';
+    encoder: 'libx264' | 'h264_vaapi';
+    outputPath: string;
+  }) => Promise<TimelineExportResult>;
+  cancelTimelineExport: (id: string) => Promise<{ cancelled: boolean }>;
+  onTimelineExportProgress: (cb: (p: TimelineExportProgress) => void) => () => void;
+  revealExport: (path: string) => Promise<boolean>;
 }
 
 declare global {
