@@ -3,14 +3,23 @@ import {
   addClip,
   addMedia,
   createProject,
+  defaultTextClip,
   updateTrack,
   type Clip,
   type MediaAsset,
   type Project,
 } from './project';
 import {
+  ASS_FILENAME_PLACEHOLDER,
+  applyAssPath,
+  assAlpha,
+  assColorBgr,
+  assTime,
+  buildAssSubtitles,
   buildExportGraph,
   buildFfmpegArgs,
+  escapeAssText,
+  escapeFilterPath,
   resolveExportSize,
   validateTimelineExport,
   type BuildExportOptions,
@@ -212,6 +221,130 @@ describe('buildExportGraph video', () => {
     expect(args[args.length - 1]).toBe('/tmp/out.mp4');
     const x264 = buildFfmpegArgs(p, LIB, '/tmp/out.mp4');
     expect(x264).toEqual(expect.arrayContaining(['-c:v', 'libx264', '-preset', 'medium', '-crf', '20']));
+  });
+});
+
+describe('buildExportGraph text clips (ASS subtitles)', () => {
+  function withText(p: Project, overrides: Partial<Clip> = {}): Project {
+    const draft = defaultTextClip('T1', 1, p.canvas, {
+      id: 't1',
+      text: 'Xin chào Việt Nam',
+      ...overrides,
+    });
+    const r = addClip(p, draft);
+    expect(r.ok, r.error).toBe(true);
+    return r.project;
+  }
+
+  it('emits no ASS content or subtitles filter when there are no text clips', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2 }));
+    const g = graph(p);
+    expect(g.assContent).toBeNull();
+    expect(g.filterComplex).toContain('[vov1]null[vpre]');
+    expect(g.filterComplex).not.toContain('ass=');
+  });
+
+  it('builds ASS style overrides, timing window and Vietnamese text', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p = withText(p, { start: 1, duration: 2, fontSize: 60, bold: true, align: 'center' });
+    const g = graph(p);
+    expect(g.assContent).toBeTruthy();
+    expect(g.filterComplex).toContain(`ass=filename='${ASS_FILENAME_PLACEHOLDER}'`);
+    const ass = g.assContent!;
+    expect(ass).toContain('PlayResX: 1920');
+    expect(ass).toContain('PlayResY: 1080');
+    expect(ass).toContain('Dialogue: 1,0:00:01.00,0:00:03.00,Default');
+    expect(ass).toContain('\\an5\\pos(960,960)\\fnDejaVu Sans\\fs60\\b1');
+    expect(ass).toContain('Xin chào Việt Nam');
+    expect(ass).not.toMatch(/Dialogue: 0,.*,Box,/);
+  });
+
+  it('scales font size and position with the 720p preset', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p = withText(p, { start: 0, duration: 2, fontSize: 48, x: 0, y: 420 });
+    const g = graph(p, { preset: '720p' });
+    expect(g.width).toBe(1280);
+    expect(g.height).toBe(720);
+    const ass = g.assContent!;
+    expect(ass).toContain('PlayResX: 1280');
+    expect(ass).toContain('PlayResY: 720');
+    expect(ass).toContain('\\pos(640,640)');
+    expect(ass).toContain('\\fs32');
+  });
+
+  it('maps colors, alpha, alignment and background box events', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p = withText(p, {
+      start: 0,
+      duration: 2,
+      color: '#ff0000',
+      outlineColor: '#00ff00',
+      backgroundColor: '#0000ff',
+      backgroundOpacity: 0.5,
+      opacity: 0.8,
+      align: 'left',
+      outlineWidth: 3,
+    });
+    const ass = graph(p).assContent!;
+    // Red primary => BGR 0000FF; outline green => 00FF00; background blue => FF0000.
+    expect(ass).toContain('\\an4');
+    expect(ass).toContain('\\c&H0000FF&');
+    expect(ass).toContain('\\3c&H00FF00&');
+    expect(ass).toContain('Dialogue: 0,0:00:00.00,0:00:02.00,Box');
+    expect(ass).toContain('\\3c&HFF0000&');
+    // opacity 0.8 => alpha 0x33 (51); box alpha = 0.8 * 0.5 = 0.4 => 0x99 (153).
+    expect(ass).toContain('\\1a&H33&');
+    expect(ass).toContain('\\3a&H99&');
+    expect(ass).toContain('\\bord3');
+    // Box padding = outline 3 + fontSize 48*0.2 = 12.6 => rounded 13.
+    expect(ass).toContain('\\bord13');
+  });
+
+  it('escapes quotes, colons, percent, braces, newlines and diacritics safely', () => {
+    expect(escapeAssText('Xin "chào": 100% {ok}\r\nDòng 2')).toBe('Xin "chào": 100% \\{ok\\}\\NDòng 2');
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p = withText(p, {
+      start: 0,
+      duration: 2,
+      text: 'Xin "chào": 100% {ok}\nDòng 2',
+    });
+    const ass = graph(p).assContent!;
+    expect(ass).toContain('Xin "chào": 100% \\{ok\\}\\NDòng 2');
+    // The ASS line stays single-line: exactly one Dialogue event for one text clip.
+    expect(ass.split('\n').filter((l) => l.startsWith('Dialogue:'))).toHaveLength(1);
+  });
+
+  it('helpers: assTime, assColorBgr, assAlpha, escapeFilterPath, applyAssPath', () => {
+    expect(assTime(0)).toBe('0:00:00.00');
+    expect(assTime(65.456)).toBe('0:01:05.46');
+    expect(assColorBgr('#123456', [0, 0, 0])).toBe('563412');
+    expect(assAlpha(1)).toBe('00');
+    expect(assAlpha(0)).toBe('FF');
+    expect(escapeFilterPath('/tmp/a:b\'c.ass')).toBe('/tmp/a\\:b\\\'c.ass');
+
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p = withText(p, { start: 0, duration: 2 });
+    const g = graph(p);
+    const args = applyAssPath(g, '/tmp/kcut test.ass');
+    expect(args.join(' ')).toContain("ass=filename='/tmp/kcut test.ass'");
+    expect(args.join(' ')).not.toContain(ASS_FILENAME_PLACEHOLDER);
+  });
+
+  it('buildAssSubtitles ignores empty text and zero opacity clips', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p = withText(p, { start: 0, duration: 2, text: '   ' });
+    expect(buildAssSubtitles(p, 1920, 1080)).toBeNull();
+    let p2 = baseProject();
+    p2 = withClip(p2, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p2 = withText(p2, { start: 0, duration: 2, opacity: 0 });
+    expect(buildAssSubtitles(p2, 1920, 1080)).toBeNull();
   });
 });
 

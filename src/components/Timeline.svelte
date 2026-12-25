@@ -28,7 +28,7 @@
     for (const track of editor.project.tracks) {
       map[track.id] = P.clipsOnTrack(editor.project, track.id).map((clip) => ({
         clip,
-        media: mediaById[clip.mediaId],
+        media: clip.mediaId ? mediaById[clip.mediaId] : undefined,
       }));
     }
     return map;
@@ -173,7 +173,7 @@
     editor.selectedClipId = clip.id;
     const track = P.getTrack(editor.project, clip.trackId);
     if (!track || track.locked) return;
-    const media = P.getMedia(editor.project, clip.mediaId);
+    const media = clip.mediaId ? P.getMedia(editor.project, clip.mediaId) : undefined;
     const state: DragState = {
       mode,
       clipId: clip.id,
@@ -282,6 +282,8 @@
       <input type="range" min="12" max="240" step="1" bind:value={editor.zoom} aria-label="Thu phóng timeline" />
       <span class="zoom-value">{Math.round(editor.zoom)} px/s</span>
     </label>
+    <button class="text-btn" onclick={() => editor.addTextClip()} title="Thêm clip chữ tại playhead trên track T1">+ Chữ</button>
+    <button class="text-btn" onclick={() => void editor.importSrtDialog()} title="Nhập tệp phụ đề .srt thành clip chữ">Nhập phụ đề .srt</button>
     <span class="snap-hint">Bắt dính: playhead · mép clip · 00:00 (≤{SNAP_PX}px) · Ctrl+lăn chuột để zoom</span>
   </div>
 
@@ -359,12 +361,12 @@
             >
               {#each clipRowsByTrack[track.id] ?? [] as row (row.clip.id)}
                 <div
-                  class={'clip kind-' + (row.media?.kind ?? 'video') + (editor.selectedClipId === row.clip.id ? ' selected' : '') + (track.locked ? ' locked' : '') + (editor.isMediaMissing(row.clip.mediaId) ? ' missing' : '')}
+                  class={'clip kind-' + (row.clip.kind === 'text' ? 'text' : row.media?.kind ?? 'video') + (editor.selectedClipId === row.clip.id ? ' selected' : '') + (track.locked ? ' locked' : '') + (!row.clip.kind?.startsWith('text') && row.clip.mediaId && editor.isMediaMissing(row.clip.mediaId) ? ' missing' : '')}
                   role="button"
                   tabindex="0"
-                  aria-label="{row.media?.name ?? 'Clip'} {formatDuration(row.clip.duration)}{editor.isMediaMissing(row.clip.mediaId) ? ' — thiếu tệp' : ''}"
+                  aria-label="{(row.clip.kind === 'text' ? (row.clip.text || 'Chữ') : row.media?.name ?? 'Clip')} {formatDuration(row.clip.duration)}{row.clip.kind !== 'text' && row.clip.mediaId && editor.isMediaMissing(row.clip.mediaId) ? ' — thiếu tệp' : ''}"
                   style="left:{row.clip.start * editor.zoom}px; width:{Math.max(4, row.clip.duration * editor.zoom)}px"
-                  title="{row.media?.name ?? 'Clip'} · {formatDuration(row.clip.duration)}{editor.isMediaMissing(row.clip.mediaId) ? ' · Thiếu tệp — hãy gắn lại trong Thư viện media' : ''}"
+                  title="{row.clip.kind === 'text' ? (row.clip.text || 'Chữ') : row.media?.name ?? 'Clip'} · {formatDuration(row.clip.duration)}{row.clip.kind !== 'text' && row.clip.mediaId && editor.isMediaMissing(row.clip.mediaId) ? ' · Thiếu tệp — hãy gắn lại trong Thư viện media' : ''}"
                   onpointerdown={(e) => onClipPointerDown(e, row.clip)}
                   onkeydown={(e) => {
                     if (e.key === 'Enter') {
@@ -374,7 +376,7 @@
                     }
                   }}
                 >
-                  {#if row.media && row.media.kind !== 'image' && row.media.hasAudio && !editor.isMediaMissing(row.clip.mediaId)}
+                  {#if row.clip.kind !== 'text' && row.media && row.media.kind !== 'image' && row.media.hasAudio && row.clip.mediaId && !editor.isMediaMissing(row.clip.mediaId)}
                     <ClipWaveform {editor} media={row.media} clip={row.clip} />
                   {/if}
                   <div
@@ -386,10 +388,10 @@
                     onpointerdown={(e) => onHandleDown(e, row.clip, 'trim-l')}
                   ></div>
                   <div class="clip-label">
-                    {#if editor.isMediaMissing(row.clip.mediaId)}
+                    {#if row.clip.kind !== 'text' && row.clip.mediaId && editor.isMediaMissing(row.clip.mediaId)}
                       <span class="missing-pill">Thiếu file</span>
                     {/if}
-                    <span class="clip-name">{row.media?.name ?? '?'}</span>
+                    <span class="clip-name">{row.clip.kind === 'text' ? (row.clip.text || 'Chữ').split('\n')[0] : row.media?.name ?? '?'}</span>
                     <span class="clip-dur">{formatDuration(row.clip.duration)}</span>
                   </div>
                   <div
@@ -584,6 +586,11 @@
   .clip.kind-video { background: linear-gradient(180deg, #2b5d9e, #1e4478); }
   .clip.kind-image { background: linear-gradient(180deg, #6b4a9c, #4c3372); }
   .clip.kind-audio { background: linear-gradient(180deg, #1f7a5c, #155b43); }
+  .clip.kind-text { background: linear-gradient(180deg, #b45309, #7c3a0a); }
+  .text-btn {
+    font-size: 11px;
+    padding: 3px 8px;
+  }
   .clip.missing {
     background: repeating-linear-gradient(135deg, #4a1a1a 0 8px, #2a1212 8px 16px);
     border-color: #ef4444;

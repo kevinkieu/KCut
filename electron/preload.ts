@@ -59,6 +59,7 @@ export interface KCutAPI {
     suggestedName?: string;
   }) => Promise<{ path: string } | null>;
   openProject: () => Promise<{ path: string; content: string } | null>;
+  openSrtDialog: () => Promise<{ path: string; name: string; content: string } | { error: string } | null>;
   // autosave
   autosaveWrite: (content: string) => Promise<{ path: string; savedAt: number }>;
   autosaveRead: () => Promise<{ content: string; savedAt: number } | null>;
@@ -105,6 +106,7 @@ const api: KCutAPI = {
   getPathForFile: (file) => webUtils.getPathForFile(file),
   saveProject: (req) => ipcRenderer.invoke('project:save', req),
   openProject: () => ipcRenderer.invoke('project:open'),
+  openSrtDialog: () => ipcRenderer.invoke('subtitles:openDialog'),
   autosaveWrite: (content) => ipcRenderer.invoke('autosave:write', content),
   autosaveRead: () => ipcRenderer.invoke('autosave:read'),
   autosaveClear: () => ipcRenderer.invoke('autosave:clear'),

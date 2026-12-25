@@ -1,4 +1,4 @@
-# KCut — Timeline Editor (Slice 1B)
+# KCut — Timeline Editor (Slice 2A)
 
 Electron + TypeScript + Svelte 5 video editor on Linux Mint.
 Preview uses Mediabunny + WebCodecs with WebGL2 compositing; timeline export and waveform peaks use native FFmpeg (`libx264` / `h264_vaapi`).
@@ -22,8 +22,8 @@ FFprobe: `KCUT_FFPROBE` overrides, default `~/.local/bin/ffprobe`.
 ## Features
 
 ### Project model & editing (Slice 1A)
-- **Project model v1** (`src/lib/project.ts`): typed `Project`, `MediaAsset`, `Track`, `Clip`; default 1920×1080@30 canvas with tracks **V2 (lớp phủ)**, **V1 (chính)**, **A1 (âm thanh)**. Pure operations with validation:
-  `createProject`, `addMedia`, `removeMedia`, `addClip`, `moveClip`, `trimClipStart`, `trimClipEnd`, `setClipSourceRange`, `splitClip`, `deleteClip`, `duplicateClip`, `updateClip`, `updateTrack`, `relinkMedia`, `clipAtTime`, `clipsAtTime`, `clipsOnTrack`, `projectDuration`, `findFreeStart`, `serializeProject`, `deserializeProject`.
+- **Project model v2** (`src/lib/project.ts`): typed `Project`, `MediaAsset`, `Track`, `Clip`; default 1920×1080@30 canvas with tracks **T1 (chữ)**, **V2 (lớp phủ)**, **V1 (chính)**, **A1 (âm thanh)**. Schema v2 adds the `text` track kind and text clips; v1 project files still load and migrate automatically (schemaVersion 2 + an empty T1 track). Pure operations with validation:
+  `createProject`, `addMedia`, `removeMedia`, `addClip`, `moveClip`, `trimClipStart`, `trimClipEnd`, `setClipSourceRange`, `splitClip`, `deleteClip`, `duplicateClip`, `updateClip`, `updateTrack`, `relinkMedia`, `clipAtTime`, `clipsAtTime`, `clipsOnTrack`, `projectDuration`, `findFreeStart`, `serializeProject`, `deserializeProject`, `defaultTextClip`, `isTextClip`.
 - **Media bin**: multi-select open dialog (video/image/audio), window drag-and-drop, optional “+ Mẫu” sample loader; main-process ffprobe metadata + FFmpeg thumbnail cache in `userData/thumbnails`; double-click or “+ Thêm” adds at the playhead, drag a card onto a timeline track (compatible tracks only); remove from bin also removes its clips and is undoable.
 - **Timeline**: time ruler with draggable playhead, zoom slider + Ctrl+wheel, horizontal scroll; V2/V1/A1 track rows with lock/mute toggles; clip blocks show name and duration; horizontal and cross-track drag with snapping to playhead, clip edges and 00:00 within 8px; trim by dragging left/right edges; no same-track overlap; selected clip highlighted.
 - **Clip inspector**: start, duration, source in/out, volume, opacity, scale, position X/Y numeric inputs that update the model; split/duplicate/delete buttons.
@@ -41,6 +41,14 @@ FFprobe: `KCUT_FFPROBE` overrides, default `~/.local/bin/ffprobe`.
 - **Pre-export validation** (Vietnamese messages, no crash): empty timeline, zero duration, missing media files (by name, asks to relink), invalid project data.
 - **End-to-end test** (`npm run test:export`, `scripts/test-export.mjs`): builds a project from samples (V1 main-a trimmed + gap + main-b, V2 overlay scaled/positioned with opacity, A1 audio), runs the shared graph builder + FFmpeg headlessly, ffprobes h264 1920×1080 + AAC + duration, extracts raw frames during overlay and during the gap, and verifies gap frame is near-black while overlay frame is not.
 - The old prototype sample export panel was removed and replaced by the timeline export panel. The legacy prototype IPC chain remains in main/preload for reference and `npm run smoke` still verifies both prototype encoders independently.
+
+### Text clips & SRT subtitles (Slice 2A)
+- **Text clips** on track **T1 (Chữ)** above V2: `kind: 'text'` clips need no media; fields `text` (multi-line), `fontFamily`, `fontSize`, `color`, `outlineColor`, `outlineWidth`, `backgroundColor`, `backgroundOpacity`, `bold`, `align`, `x`, `y`, `opacity`. Defaults: DejaVu Sans, 48px at 1080p, white text, black 2px outline, centred near the bottom (`y = height/2 − 120`). All existing clip operations work: add/move/trim/split/duplicate/delete/undo; same-track overlap is rejected; text clips stay on text tracks (no media drag onto T1).
+- **Text UI**: “+ Chữ” toolbar button adds a 3s text clip at the playhead on T1 and selects it; the clip inspector shows a multi-line textarea, font family select (DejaVu Sans, Liberation Sans, DejaVu Sans Mono, sans-serif), size, text/outline/background colour pickers, outline width, background opacity, bold toggle, align buttons, X/Y, opacity and start/duration. Timeline renders text clips in orange with their first text line as the label.
+- **Preview**: active text clips are drawn over the WebGL2 preview on a transparent 960×540 overlay texture (font, size, colour, outline, background box, alignment, opacity, position scaled from the project canvas to preview size).
+- **Export**: text clips are burned in with FFmpeg's `ass` filter (libass). A pure builder in `electron/exportGraph.ts` generates one ASS file per export (`PlayResX/Y` = output size, per-clip `\an` / `\pos` / `\fn` / `\fs` / `\b` / colours / alpha / `\bord`, `Dialogue` start/end = clip timing, optional `Box` style event for background). Text is escaped for newlines, braces, quotes, colons and percent; Vietnamese diacritics are preserved. Font size and position scale with the 1080p/720p preset. The main process writes the ASS to `os.tmpdir()` and removes it after export.
+- **SRT import**: “Nhập phụ đề .srt” opens a file dialog and imports cues onto T1 with the subtitle default style as a single undo step. Pure parser `src/lib/srt.ts` (unit tested) handles BOM, CRLF, missing index lines, multi-line text, HTML tags (`<i>`, `<font>`, …), clamps overlapping cues and skips malformed/empty cues; the toast reports `Đã nhập N phụ đề, bỏ qua M` plus the number of adjusted overlapping cues.
+- **Tests**: model migration/round-trip/text operations, SRT parser, ASS timing/style/scaling/escaping; `npm run test:export` also exports a Vietnamese text clip plus an SRT-parsed cue and verifies burned-in pixels in the text region against the same export without text.
 
 ### Waveform on audio clips (Slice 1B)
 - Main process computes peaks with `ffmpeg -i file -ac 1 -ar 8000 -f f32le -` and min/max buckets (0.05s per bucket, capped at 4000 buckets); cached as JSON in `userData/waveforms` keyed by file path + mtime + size; exposed via `waveform:get` IPC.
@@ -68,11 +76,12 @@ FFprobe: `KCUT_FFPROBE` overrides, default `~/.local/bin/ffprobe`.
 
 ## Architecture
 
-- `electron/main.ts` — BrowserWindow (contextIsolation on, nodeIntegration off, sandbox on), narrow IPC handlers: media dialog/probe/thumbnail/checkPaths/relink, project save/open/resolveRelinks, autosave atomic write/read/clear, waveform peaks cache, timeline export validate/pickOutput/start/cancel/reveal with progress parsing, legacy prototype export.
+- `electron/main.ts` — BrowserWindow (contextIsolation on, nodeIntegration off, sandbox on), narrow IPC handlers: media dialog/probe/thumbnail/checkPaths/relink, project save/open/resolveRelinks, SRT dialog (`subtitles:openDialog`), autosave atomic write/read/clear, waveform peaks cache, timeline export validate/pickOutput/start/cancel/reveal with progress parsing (writes/cleans the temporary ASS file), legacy prototype export. Optional test hooks: `KCUT_TEST_SRT_PATH` and `KCUT_TEST_EXPORT_PATH` skip the native SRT/export dialogs for scripted smoke checks.
 - `electron/exportGraph.ts` — pure FFmpeg filter-graph builder, preset scaling, pre-export validation (unit tested, reused by e2e script).
 - `electron/preload.ts` — typed `window.kcut` API only (includes `webUtils.getPathForFile` for drag-and-drop).
-- `src/lib/project.ts` — schema v1 model, pure operations, validation, relink, serialization.
-- `src/lib/project.test.ts`, `src/lib/exportGraph.test.ts` — Vitest unit tests (model ops, overlap, trim bounds, split, round-trip, validation, relink, export gap/overlay/audio/image/mute/preset/validation).
+- `src/lib/project.ts` — schema v2 model (media + text clips), v1 migration, pure operations, validation, relink, serialization.
+- `src/lib/srt.ts` — pure SRT subtitle parser (BOM/CRLF, tags, overlaps, malformed blocks).
+- `src/lib/project.test.ts`, `src/lib/exportGraph.test.ts`, `src/lib/srt.test.ts` — Vitest unit tests (model ops, overlap, trim bounds, split, migration, round-trip, text clips, SRT parsing, ASS timing/style/scaling/escaping, export gap/overlay/audio/image/mute/preset/validation).
 - `src/lib/editor.svelte.ts` — Svelte 5 runes editor state, history, autosave/save/open actions, missing-media tracking, relink flow, waveform cache.
 - `src/lib/media.ts`, `src/lib/assetCache.ts`, `src/lib/audio.ts` — Mediabunny loading, blob cache, Web Audio preview engine.
 - `src/components/MediaBin.svelte`, `Timeline.svelte`, `ClipWaveform.svelte`, `Inspector.svelte`, `Preview.svelte`, `ExportPanel.svelte`.
@@ -81,7 +90,10 @@ FFprobe: `KCUT_FFPROBE` overrides, default `~/.local/bin/ffprobe`.
 
 ## Limitations
 
-- Export supports the built-in V2/V1/A1 model: no transitions, effects, text clips, keyframes, per-clip fades or audio resampling presets; opacity/scale/x/y are static per clip.
+- Export supports the built-in T1/V2/V1/A1 model: no transitions, effects, keyframes, per-clip fades or audio resampling presets; opacity/scale/x/y and text style are static per clip.
+- Text clips live on one fixed text track (T1); no text animation, rotation, letter spacing or per-line styling.
+- Text rendering in preview and export are close but not pixel-identical: preview uses Canvas 2D (`DejaVu Sans` etc. via fontconfig), export uses libass (ASS). Line spacing, outline thickness and background box padding differ slightly; ASS font fallback for `sans-serif` depends on fontconfig. Export positions text with `\an4/5/6` at the text block's vertical centre to match the preview anchor. Literal backslashes in text are passed through to libass, and ASS `{...}` override blocks are escaped with `\{`/`\}` (libass renders them literally in tested frames).
+- SRT import supports plain text and simple HTML tags (`<i>`, `<u>`, `<b>`, `<font>` removed, not mapped to styles); ASS positioning tags such as `{\an8}` are not converted; overlapping cues are clamped to the previous cue end (or dropped when shorter than 0.1s); only `.srt` files are supported (no `.ass`/`.vtt`).
 - Preview audio decodes whole media audio tracks lazily on play into memory (fine for samples/short clips; no streaming/decoding pipeline yet) and schedules clips at play start; editing while playing reschedules audio.
 - Waveform peaks are capped at 4000 buckets per file (0.05s buckets for files under 200s, coarser for longer files) and cached until the file's path/mtime/size changes.
 - Images use a fixed default duration of 5s (trimmable within 0–5s); GIFs are shown as still images.

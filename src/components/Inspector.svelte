@@ -6,8 +6,46 @@
   let { editor }: { editor: Editor } = $props();
 
   let clip = $derived(editor.selectedClip);
-  let media = $derived(clip ? P.getMedia(editor.project, clip.mediaId) ?? null : null);
+  let isText = $derived(clip ? P.isTextClip(clip) : false);
+  let media = $derived(clip && clip.mediaId ? P.getMedia(editor.project, clip.mediaId) ?? null : null);
   let track = $derived(clip ? P.getTrack(editor.project, clip.trackId) ?? null : null);
+
+  const TEXT_ALIGNS: P.TextAlign[] = ['left', 'center', 'right'];
+
+  function onText(e: Event) {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { text: (e.currentTarget as HTMLTextAreaElement).value });
+  }
+
+  function onTextNum(e: Event, key: 'fontSize' | 'outlineWidth' | 'backgroundOpacity') {
+    if (!clip) return;
+    const v = num(e);
+    if (v === null) {
+      resetInput(e, (clip[key] as number) ?? 0);
+      return;
+    }
+    editor.updateClipProps(clip.id, { [key]: v });
+  }
+
+  function onTextColor(e: Event, key: 'color' | 'outlineColor' | 'backgroundColor') {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { [key]: (e.currentTarget as HTMLInputElement).value });
+  }
+
+  function onFont(e: Event) {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { fontFamily: (e.currentTarget as HTMLSelectElement).value });
+  }
+
+  function toggleBold() {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { bold: !clip.bold });
+  }
+
+  function setAlign(align: P.TextAlign) {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { align });
+  }
 
   function num(e: Event): number | null {
     const input = e.currentTarget as HTMLInputElement;
@@ -77,8 +115,11 @@
     </div>
   {:else}
     <div class="clip-head">
-      <div class="clip-title" title={media?.name}>{media?.name ?? 'Clip'}</div>
+      <div class="clip-title" title={isText ? clip.text : media?.name}>
+        {isText ? (clip.text || 'Chữ').split('\n')[0] : media?.name ?? 'Clip'}
+      </div>
       <div class="clip-sub">
+        {#if isText}<span class="badge">Chữ</span>{/if}
         {#if media}<span class="badge">{kindLabel(media.kind)}</span>{/if}
         {#if track}<span class="badge track">{track.name} · {trackRoleLabel(track.id)}</span>{/if}
         {#if media}<span class="muted">nguồn {formatDuration(media.duration)}</span>{/if}
@@ -96,49 +137,120 @@
           <span>Thời lượng (s)</span>
           <input type="number" step="0.1" min={P.MIN_CLIP_DURATION} value={Number(clip.duration.toFixed(3))} onchange={onDuration} />
         </label>
-        <label>
-          <span>Nguồn vào (s)</span>
-          <input type="number" step="0.1" min="0" value={Number(clip.sourceIn.toFixed(3))} onchange={onSourceIn} />
-        </label>
-        <label>
-          <span>Nguồn ra (s)</span>
-          <input type="number" step="0.1" min="0" value={Number(clip.sourceOut.toFixed(3))} onchange={onSourceOut} />
-        </label>
+        {#if !isText}
+          <label>
+            <span>Nguồn vào (s)</span>
+            <input type="number" step="0.1" min="0" value={Number(clip.sourceIn.toFixed(3))} onchange={onSourceIn} />
+          </label>
+          <label>
+            <span>Nguồn ra (s)</span>
+            <input type="number" step="0.1" min="0" value={Number(clip.sourceOut.toFixed(3))} onchange={onSourceOut} />
+          </label>
+        {/if}
       </div>
     </div>
 
-    <div class="group">
-      <h3>Biến đổi &amp; hiển thị</h3>
-      <div class="field-grid">
-        <label>
-          <span>Độ trong suốt (0–1)</span>
-          <input type="number" step="0.05" min="0" max="1" value={Number(clip.opacity.toFixed(3))} onchange={(e) => onProp(e, 'opacity')} />
+    {#if isText}
+      <div class="group">
+        <h3>Nội dung chữ</h3>
+        <label class="block">
+          <span>Văn bản (nhiều dòng)</span>
+          <textarea rows="3" value={clip.text ?? ''} oninput={onText} aria-label="Nội dung chữ"></textarea>
         </label>
-        <label>
-          <span>Tỉ lệ (scale)</span>
-          <input type="number" step="0.05" min="0.01" value={Number(clip.scale.toFixed(3))} onchange={(e) => onProp(e, 'scale')} />
-        </label>
-        <label>
-          <span>Vị trí X (px)</span>
-          <input type="number" step="1" value={Number(clip.x.toFixed(2))} onchange={(e) => onProp(e, 'x')} />
-        </label>
-        <label>
-          <span>Vị trí Y (px)</span>
-          <input type="number" step="1" value={Number(clip.y.toFixed(2))} onchange={(e) => onProp(e, 'y')} />
-        </label>
+        <div class="field-grid">
+          <label>
+            <span>Phông chữ</span>
+            <select value={clip.fontFamily ?? P.DEFAULT_FONT_FAMILY} onchange={onFont}>
+              {#each P.FONT_FAMILIES as family}
+                <option value={family}>{family}</option>
+              {/each}
+            </select>
+          </label>
+          <label>
+            <span>Cỡ chữ (px @1080p)</span>
+            <input type="number" step="1" min="8" max="400" value={Number((clip.fontSize ?? P.DEFAULT_FONT_SIZE).toFixed(0))} onchange={(e) => onTextNum(e, 'fontSize')} />
+          </label>
+        </div>
+        <div class="field-grid" style="margin-top:8px">
+          <label>
+            <span>Màu chữ</span>
+            <input type="color" value={clip.color ?? P.DEFAULT_TEXT_COLOR} oninput={(e) => onTextColor(e, 'color')} />
+          </label>
+          <label>
+            <span>Màu viền</span>
+            <input type="color" value={clip.outlineColor ?? P.DEFAULT_OUTLINE_COLOR} oninput={(e) => onTextColor(e, 'outlineColor')} />
+          </label>
+          <label>
+            <span>Độ dày viền (px)</span>
+            <input type="number" step="0.5" min="0" max="50" value={Number((clip.outlineWidth ?? 0).toFixed(1))} onchange={(e) => onTextNum(e, 'outlineWidth')} />
+          </label>
+          <label>
+            <span>Màu nền</span>
+            <input type="color" value={clip.backgroundColor ?? P.DEFAULT_BACKGROUND_COLOR} oninput={(e) => onTextColor(e, 'backgroundColor')} />
+          </label>
+          <label>
+            <span>Độ đậm nền (0–1)</span>
+            <input type="number" step="0.05" min="0" max="1" value={Number((clip.backgroundOpacity ?? 0).toFixed(2))} onchange={(e) => onTextNum(e, 'backgroundOpacity')} />
+          </label>
+          <label>
+            <span>Độ trong suốt (0–1)</span>
+            <input type="number" step="0.05" min="0" max="1" value={Number(clip.opacity.toFixed(3))} onchange={(e) => onProp(e, 'opacity')} />
+          </label>
+        </div>
+        <div class="style-row">
+          <button class={clip.bold ? 'on' : ''} onclick={toggleBold} title="In đậm">Đậm</button>
+          {#each TEXT_ALIGNS as a}
+            <button class={clip.align === a ? 'on' : ''} onclick={() => setAlign(a)} title={`Căn ${a === 'left' ? 'trái' : a === 'center' ? 'giữa' : 'phải'}`}>
+              {a === 'left' ? 'Trái' : a === 'center' ? 'Giữa' : 'Phải'}
+            </button>
+          {/each}
+        </div>
+        <div class="field-grid" style="margin-top:8px">
+          <label>
+            <span>Vị trí X (px)</span>
+            <input type="number" step="1" value={Number(clip.x.toFixed(2))} onchange={(e) => onProp(e, 'x')} />
+          </label>
+          <label>
+            <span>Vị trí Y (px)</span>
+            <input type="number" step="1" value={Number(clip.y.toFixed(2))} onchange={(e) => onProp(e, 'y')} />
+          </label>
+        </div>
+        <p class="note">X/Y tính từ tâm canvas; dương sang phải / xuống dưới. Y mặc định đặt phụ đề gần đáy khung hình.</p>
       </div>
-      <p class="note">X/Y tính từ tâm canvas; dương sang phải / xuống dưới.</p>
-    </div>
+    {:else}
+      <div class="group">
+        <h3>Biến đổi &amp; hiển thị</h3>
+        <div class="field-grid">
+          <label>
+            <span>Độ trong suốt (0–1)</span>
+            <input type="number" step="0.05" min="0" max="1" value={Number(clip.opacity.toFixed(3))} onchange={(e) => onProp(e, 'opacity')} />
+          </label>
+          <label>
+            <span>Tỉ lệ (scale)</span>
+            <input type="number" step="0.05" min="0.01" value={Number(clip.scale.toFixed(3))} onchange={(e) => onProp(e, 'scale')} />
+          </label>
+          <label>
+            <span>Vị trí X (px)</span>
+            <input type="number" step="1" value={Number(clip.x.toFixed(2))} onchange={(e) => onProp(e, 'x')} />
+          </label>
+          <label>
+            <span>Vị trí Y (px)</span>
+            <input type="number" step="1" value={Number(clip.y.toFixed(2))} onchange={(e) => onProp(e, 'y')} />
+          </label>
+        </div>
+        <p class="note">X/Y tính từ tâm canvas; dương sang phải / xuống dưới.</p>
+      </div>
 
-    <div class="group">
-      <h3>Âm thanh</h3>
-      <div class="field-grid single">
-        <label>
-          <span>Âm lượng (0–1)</span>
-          <input type="number" step="0.05" min="0" max="1" value={Number(clip.volume.toFixed(3))} onchange={(e) => onProp(e, 'volume')} />
-        </label>
+      <div class="group">
+        <h3>Âm thanh</h3>
+        <div class="field-grid single">
+          <label>
+            <span>Âm lượng (0–1)</span>
+            <input type="number" step="0.05" min="0" max="1" value={Number(clip.volume.toFixed(3))} onchange={(e) => onProp(e, 'volume')} />
+          </label>
+        </div>
       </div>
-    </div>
+    {/if}
 
     <div class="actions">
       <button onclick={() => editor.splitAtPlayhead()} title="S">Tách tại playhead</button>
@@ -256,6 +368,48 @@
   input[type='number']:focus {
     outline: none;
     border-color: #3b82f6;
+  }
+  textarea,
+  select {
+    width: 100%;
+    box-sizing: border-box;
+    background: #0b0f14;
+    border: 1px solid #2a3542;
+    color: #e6edf6;
+    border-radius: 4px;
+    padding: 5px 6px;
+    font-size: 12px;
+    font-family: inherit;
+    resize: vertical;
+  }
+  textarea:focus,
+  select:focus {
+    outline: none;
+    border-color: #3b82f6;
+  }
+  label.block { margin-bottom: 8px; }
+  input[type='color'] {
+    width: 100%;
+    height: 26px;
+    padding: 1px;
+    background: #0b0f14;
+    border: 1px solid #2a3542;
+    border-radius: 4px;
+  }
+  .style-row {
+    display: flex;
+    gap: 5px;
+    margin-top: 8px;
+  }
+  .style-row button {
+    flex: 1;
+    font-size: 11px;
+    padding: 4px 6px;
+  }
+  .style-row button.on {
+    border-color: #3b82f6;
+    background: #1d3a63;
+    color: #bfdbfe;
   }
   .note {
     margin: 8px 0 0;

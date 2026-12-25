@@ -11,9 +11,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { deserializeProject, projectDuration, type Project } from '../src/lib/project';
 import {
-  buildFfmpegArgs,
+  applyAssPath,
+  buildExportGraph,
   validateTimelineExport,
   type ExportEncoder,
   type ExportPreset,
@@ -454,6 +456,27 @@ ipcMain.handle('project:save', async (_e, req: any) => {
   return { path: target };
 });
 
+ipcMain.handle('subtitles:openDialog', async () => {
+  // Test hook: skip the native dialog for scripted smoke checks.
+  const testSrt = process.env.KCUT_TEST_SRT_PATH;
+  if (testSrt && existsSync(testSrt)) {
+    return { path: testSrt, name: path.basename(testSrt), content: readFileSync(testSrt, 'utf8') };
+  }
+  const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+  const res = await dialog.showOpenDialog(win, {
+    title: 'Nhập phụ đề SRT',
+    properties: ['openFile'],
+    filters: [{ name: 'Phụ đề SRT', extensions: ['srt'] }],
+  });
+  if (res.canceled || !res.filePaths.length) return null;
+  const filePath = res.filePaths[0];
+  try {
+    return { path: filePath, name: path.basename(filePath), content: readFileSync(filePath, 'utf8') };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
 ipcMain.handle('project:open', async () => {
   const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
   const res = await dialog.showOpenDialog(win, {
@@ -637,6 +660,9 @@ ipcMain.handle('export:validate', async (_e, rawProject: unknown) => {
 });
 
 ipcMain.handle('export:pickOutput', async (_e, req: any) => {
+  // Test hook: skip the native dialog for scripted smoke checks.
+  const testOut = process.env.KCUT_TEST_EXPORT_PATH;
+  if (testOut) return testOut;
   let dir = '';
   try {
     dir = app.getPath('videos');
@@ -675,8 +701,17 @@ ipcMain.handle('export:start', async (event, req: any) => {
     return { ok: false, error: 'Đang có phiên xuất trùng id.' };
   }
   let args: string[];
+  let assTempPath = '';
   try {
-    args = buildFfmpegArgs(project, { preset, encoder }, outputPath);
+    const graph = buildExportGraph(project, { preset, encoder });
+    if (graph.assContent) {
+      const safeId = id.replace(/[^\w-]/g, '_');
+      assTempPath = path.join(os.tmpdir(), `kcut-ass-${safeId}-${Date.now()}.ass`);
+      writeFileSync(assTempPath, graph.assContent, 'utf8');
+      args = [...applyAssPath(graph, assTempPath), outputPath];
+    } else {
+      args = [...graph.args, outputPath];
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -744,6 +779,7 @@ ipcMain.handle('export:start', async (event, req: any) => {
       finished = true;
       entry.exited = true;
       activeExports.delete(id);
+      if (assTempPath) removeFileQuietly(assTempPath);
       resolve(result);
     };
 

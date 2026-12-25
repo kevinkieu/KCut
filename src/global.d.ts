@@ -54,6 +54,7 @@ export interface KCutAPI {
     suggestedName?: string;
   }) => Promise<{ path: string } | null>;
   openProject: () => Promise<{ path: string; content: string } | null>;
+  openSrtDialog: () => Promise<{ path: string; name: string; content: string } | { error: string } | null>;
   autosaveWrite: (content: string) => Promise<{ path: string; savedAt: number }>;
   autosaveRead: () => Promise<{ content: string; savedAt: number } | null>;
   autosaveClear: () => Promise<void>;

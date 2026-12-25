@@ -20,6 +20,8 @@
   let vbo: WebGLBuffer | null = null;
   const textures: WebGLTexture[] = [];
   const layerCanvases: HTMLCanvasElement[] = [];
+  let textCanvas: HTMLCanvasElement | null = null;
+  let textTexture: WebGLTexture | null = null;
 
   let previewFps = $state(0);
   let renderError = $state('');
@@ -254,8 +256,72 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       textures.push(tex);
     }
+    // Text overlay canvas/texture (preview size, transparent background).
+    textCanvas = document.createElement('canvas');
+    textCanvas.width = W;
+    textCanvas.height = H;
+    textTexture = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, textTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  function drawTextClip(
+    ctx: CanvasRenderingContext2D,
+    clip: Clip,
+    canvasW: number,
+    canvasH: number,
+  ) {
+    const text = clip.text ?? '';
+    if (!text.trim()) return;
+    const opacity = Math.min(1, Math.max(0, clip.opacity));
+    if (opacity <= 0.001) return;
+    const sx = W / canvasW;
+    const sy = H / canvasH;
+    const fontSize = Math.max(1, (clip.fontSize ?? 48) * sx);
+    const family = clip.fontFamily || 'DejaVu Sans';
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.font = `${clip.bold ? 'bold ' : ''}${fontSize}px "${family}", sans-serif`;
+    ctx.textAlign = clip.align === 'left' ? 'left' : clip.align === 'right' ? 'right' : 'center';
+    ctx.textBaseline = 'middle';
+    const lines = text.replace(/\r\n?/g, '\n').split('\n');
+    const lineHeight = fontSize * 1.2;
+    const totalH = lines.length * lineHeight;
+    const ax = W / 2 + (clip.x ?? 0) * sx;
+    const ay = H / 2 + (clip.y ?? 0) * sy;
+    let maxW = 0;
+    for (const line of lines) maxW = Math.max(maxW, ctx.measureText(line).width);
+    const bgOpacity = Math.min(1, Math.max(0, clip.backgroundOpacity ?? 0));
+    if (bgOpacity > 0.01) {
+      const padding = ((clip.outlineWidth ?? 0) + (clip.fontSize ?? 48) * 0.2) * sx;
+      let x0: number;
+      if (ctx.textAlign === 'left') x0 = ax - padding;
+      else if (ctx.textAlign === 'right') x0 = ax - maxW - padding;
+      else x0 = ax - maxW / 2 - padding;
+      const y0 = ay - totalH / 2 - padding;
+      ctx.globalAlpha = opacity * bgOpacity;
+      ctx.fillStyle = clip.backgroundColor || '#000000';
+      ctx.fillRect(x0, y0, maxW + padding * 2, totalH + padding * 2);
+      ctx.globalAlpha = opacity;
+    }
+    const outline = Math.max(0, clip.outlineWidth ?? 0);
+    for (let i = 0; i < lines.length; i++) {
+      const y = ay - totalH / 2 + lineHeight * (i + 0.5);
+      if (outline > 0) {
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = outline * 2 * sx;
+        ctx.strokeStyle = clip.outlineColor || '#000000';
+        ctx.strokeText(lines[i], ax, y);
+      }
+      ctx.fillStyle = clip.color || '#ffffff';
+      ctx.fillText(lines[i], ax, y);
+    }
+    ctx.restore();
   }
 
   function uploadCanvas(tex: WebGLTexture, canvas: HTMLCanvasElement) {
@@ -300,7 +366,7 @@
     for (const track of videoTracks) {
       const clip = P.clipAtTime(project, track.id, t);
       if (!clip) continue;
-      const media = P.getMedia(project, clip.mediaId);
+      const media = clip.mediaId ? P.getMedia(project, clip.mediaId) : undefined;
       if (!media) continue;
       if (editor.isMediaMissing(media.id)) {
         missingName = media.name;
@@ -372,6 +438,24 @@
       const yBot = 1 - ((cy + baseH / 2) / H) * 2;
       drawLayer(textures[layerIndex], clip.opacity, x0, yBot, x1, yTop);
       layerIndex += 1;
+    }
+
+    // Text clips on text tracks, composited on top of all video layers.
+    const textTracks = project.tracks.filter((tr) => tr.kind === 'text');
+    if (textCanvas && textTexture) {
+      const tctx = textCanvas.getContext('2d')!;
+      tctx.clearRect(0, 0, W, H);
+      let anyText = false;
+      for (const track of textTracks) {
+        const clip = P.clipAtTime(project, track.id, t);
+        if (!clip) continue;
+        drawTextClip(tctx, clip, project.canvas.width, project.canvas.height);
+        anyText = true;
+      }
+      if (anyText) {
+        uploadCanvas(textTexture, textCanvas);
+        drawLayer(textTexture, 1, -1, -1, 1, 1);
+      }
     }
 
     // Prune inactive clip decoders/samples.

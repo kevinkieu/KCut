@@ -97,13 +97,15 @@ export class AudioEngine {
     // Collect clips that can produce audio.
     const candidates = project.clips.filter((clip) => {
       const track = getTrack(project, clip.trackId);
-      if (!track || track.muted || clip.volume <= 0) return false;
+      if (!track || track.kind === 'text' || track.muted || clip.volume <= 0) return false;
+      if (!clip.mediaId) return false;
       const media = getMedia(project, clip.mediaId);
       return Boolean(media && media.hasAudio && media.kind !== 'image');
     });
     if (!candidates.length) return;
     const mediaNeeded = new Map<string, MediaAsset>();
     for (const clip of candidates) {
+      if (!clip.mediaId) continue;
       const m = getMedia(project, clip.mediaId);
       if (m) mediaNeeded.set(m.id, m);
     }
@@ -118,7 +120,7 @@ export class AudioEngine {
     const baseWhen = ctx.currentTime + 0.04;
     for (const clip of candidates) {
       const end = clipEnd(clip);
-      if (startTime >= end) continue;
+      if (startTime >= end || !clip.mediaId) continue;
       const buf = buffers.get(clip.mediaId);
       if (!buf) continue;
       const offsetInClip = Math.max(0, startTime - clip.start);

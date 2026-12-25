@@ -48,7 +48,9 @@
     elapsedMs = 0;
     cancelRequested = false;
     try {
-      const validation = await window.kcut.validateExport(editor.project);
+      // Svelte $state proxies cannot cross Electron IPC structured clone.
+      const plain = JSON.parse(JSON.stringify(editor.project));
+      const validation = await window.kcut.validateExport(plain);
       if (!validation.ok) {
         phase = 'error';
         errorMsg = validation.errors.join(' ');
@@ -72,7 +74,7 @@
       }, 200);
       const res = await window.kcut.startTimelineExport({
         id,
-        project: editor.project,
+        project: plain,
         preset,
         encoder,
         outputPath: target,

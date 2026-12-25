@@ -1,15 +1,25 @@
-// KCut project model — schema v1 and pure timeline operations.
+// KCut project model — schema v2 and pure timeline operations.
 // All mutating functions are pure: they never modify the input project and
 // return a new Project (plus an OpResult wrapper for operations that can fail).
+// Schema v2 adds the text track kind (T1) and text clips; v1 files migrate.
 
-export const PROJECT_SCHEMA_VERSION = 1 as const;
+export const PROJECT_SCHEMA_VERSION = 2 as const;
 export const MIN_CLIP_DURATION = 0.1;
 export const DEFAULT_IMAGE_DURATION = 5;
+export const DEFAULT_TEXT_DURATION = 3;
+export const FONT_FAMILIES = ['DejaVu Sans', 'Liberation Sans', 'DejaVu Sans Mono', 'sans-serif'] as const;
+export const DEFAULT_FONT_FAMILY = 'DejaVu Sans';
+export const DEFAULT_FONT_SIZE = 48;
+export const DEFAULT_TEXT_COLOR = '#ffffff';
+export const DEFAULT_OUTLINE_COLOR = '#000000';
+export const DEFAULT_BACKGROUND_COLOR = '#000000';
 
 const EPS = 1e-6;
 
 export type MediaKind = 'video' | 'image' | 'audio';
-export type TrackKind = 'video' | 'audio';
+export type TrackKind = 'video' | 'audio' | 'text';
+export type TextAlign = 'left' | 'center' | 'right';
+export const TEXT_ALIGNS: TextAlign[] = ['left', 'center', 'right'];
 
 export interface CanvasSettings {
   width: number;
@@ -39,7 +49,10 @@ export interface Track {
 
 export interface Clip {
   id: string;
-  mediaId: string;
+  /** 'text' for text clips; 'media' (or undefined in v1 files) for media clips. */
+  kind?: 'media' | 'text';
+  /** Required for media clips, absent for text clips. */
+  mediaId?: string;
   trackId: string;
   start: number;
   duration: number;
@@ -50,7 +63,39 @@ export interface Clip {
   scale: number;
   x: number;
   y: number;
+  // Text clip fields (only meaningful when kind === 'text').
+  text?: string;
+  fontFamily?: string;
+  fontSize?: number;
+  color?: string;
+  outlineColor?: string;
+  outlineWidth?: number;
+  backgroundColor?: string;
+  backgroundOpacity?: number;
+  bold?: boolean;
+  align?: TextAlign;
 }
+
+export type ClipPatch = Partial<
+  Pick<
+    Clip,
+    | 'volume'
+    | 'opacity'
+    | 'scale'
+    | 'x'
+    | 'y'
+    | 'text'
+    | 'fontFamily'
+    | 'fontSize'
+    | 'color'
+    | 'outlineColor'
+    | 'outlineWidth'
+    | 'backgroundColor'
+    | 'backgroundOpacity'
+    | 'bold'
+    | 'align'
+  >
+>;
 
 export interface Project {
   schemaVersion: typeof PROJECT_SCHEMA_VERSION;
@@ -154,6 +199,10 @@ export function clipsForMedia(project: Project, mediaId: string): Clip[] {
   return project.clips.filter((c) => c.mediaId === mediaId);
 }
 
+export function isTextClip(clip: Pick<Clip, 'kind'>): boolean {
+  return clip.kind === 'text';
+}
+
 export function projectDuration(project: Project): number {
   let end = 0;
   for (const clip of project.clips) {
@@ -163,6 +212,7 @@ export function projectDuration(project: Project): number {
 }
 
 export function trackAcceptsMedia(track: Track, media: Pick<MediaAsset, 'kind'>): boolean {
+  if (track.kind === 'text') return false;
   if (track.kind === 'audio') return media.kind === 'audio';
   return media.kind === 'video' || media.kind === 'image';
 }
@@ -245,6 +295,7 @@ export function createProject(
     canvas: { width: 1920, height: 1080, fps: 30 },
     media: [],
     tracks: [
+      { id: 'T1', kind: 'text', name: 'T1', locked: false, muted: false },
       { id: 'V2', kind: 'video', name: 'V2', locked: false, muted: false },
       { id: 'V1', kind: 'video', name: 'V1', locked: false, muted: false },
       { id: 'A1', kind: 'audio', name: 'A1', locked: false, muted: false },
@@ -262,6 +313,7 @@ export function defaultClip(
   const duration = Math.max(MIN_CLIP_DURATION, Math.min(media.duration, 5));
   const base: Clip = {
     id: newId('clip'),
+    kind: 'media',
     mediaId: media.id,
     trackId,
     start: Math.max(0, start),
@@ -279,6 +331,89 @@ export function defaultClip(
     merged.sourceOut = merged.sourceIn + merged.duration;
   }
   return merged;
+}
+
+/** Default Y position for subtitles: centred near the bottom of the canvas. */
+export function defaultTextY(canvas: CanvasSettings): number {
+  return Math.round(canvas.height / 2 - 120);
+}
+
+function clampTextClip(clip: Clip, canvas: CanvasSettings): Clip {
+  const align: TextAlign =
+    clip.align === 'left' || clip.align === 'center' || clip.align === 'right' ? clip.align : 'center';
+  return {
+    ...clip,
+    kind: 'text',
+    mediaId: undefined,
+    sourceIn: 0,
+    sourceOut: clip.duration,
+    text: typeof clip.text === 'string' ? clip.text : '',
+    fontFamily:
+      typeof clip.fontFamily === 'string' && clip.fontFamily.trim() ? clip.fontFamily : DEFAULT_FONT_FAMILY,
+    fontSize: clamp(
+      isFiniteNumber(clip.fontSize) && clip.fontSize > 0 ? clip.fontSize : DEFAULT_FONT_SIZE,
+      8,
+      400,
+    ),
+    color: typeof clip.color === 'string' && clip.color ? clip.color : DEFAULT_TEXT_COLOR,
+    outlineColor:
+      typeof clip.outlineColor === 'string' && clip.outlineColor ? clip.outlineColor : DEFAULT_OUTLINE_COLOR,
+    outlineWidth: clamp(
+      isFiniteNumber(clip.outlineWidth) ? clip.outlineWidth : 2,
+      0,
+      50,
+    ),
+    backgroundColor:
+      typeof clip.backgroundColor === 'string' && clip.backgroundColor
+        ? clip.backgroundColor
+        : DEFAULT_BACKGROUND_COLOR,
+    backgroundOpacity: clamp(
+      isFiniteNumber(clip.backgroundOpacity) ? clip.backgroundOpacity : 0,
+      0,
+      1,
+    ),
+    bold: Boolean(clip.bold),
+    align,
+    opacity: clamp(clip.opacity, 0, 1),
+    scale: 1,
+    x: isFiniteNumber(clip.x) ? clip.x : 0,
+    y: isFiniteNumber(clip.y) ? clip.y : defaultTextY(canvas),
+  };
+}
+
+export function defaultTextClip(
+  trackId: string,
+  start: number,
+  canvas: CanvasSettings = { width: 1920, height: 1080, fps: 30 },
+  overrides: Partial<Clip> = {},
+): Clip {
+  const duration = Math.max(MIN_CLIP_DURATION, overrides.duration ?? DEFAULT_TEXT_DURATION);
+  const base: Clip = {
+    id: newId('text'),
+    kind: 'text',
+    trackId,
+    start: Math.max(0, start),
+    duration,
+    sourceIn: 0,
+    sourceOut: duration,
+    volume: 1,
+    opacity: 1,
+    scale: 1,
+    x: 0,
+    y: defaultTextY(canvas),
+    text: '',
+    fontFamily: DEFAULT_FONT_FAMILY,
+    fontSize: DEFAULT_FONT_SIZE,
+    color: DEFAULT_TEXT_COLOR,
+    outlineColor: DEFAULT_OUTLINE_COLOR,
+    outlineWidth: 2,
+    backgroundColor: DEFAULT_BACKGROUND_COLOR,
+    backgroundOpacity: 0,
+    bold: false,
+    align: 'center',
+  };
+  const merged: Clip = { ...base, ...overrides, id: overrides.id ?? base.id, kind: 'text', trackId };
+  return clampTextClip({ ...merged, duration }, canvas);
 }
 
 // ---------------------------------------------------------------------------
@@ -320,11 +455,16 @@ export function updateTrack(
 
 export function addClip(project: Project, clip: Clip): OpResult {
   if (project.clips.some((c) => c.id === clip.id)) return fail(project, 'Clip id đã tồn tại');
-  const media = getMedia(project, clip.mediaId);
-  if (!media) return fail(project, 'Không tìm thấy media');
+  const isText = clip.kind === 'text';
   const track = getTrack(project, clip.trackId);
   if (!track) return fail(project, 'Không tìm thấy track');
-  if (!trackAcceptsMedia(track, media)) return fail(project, 'Track không tương thích với media');
+  if (isText) {
+    if (track.kind !== 'text') return fail(project, 'Track không nhận clip chữ');
+  } else {
+    const media = clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
+    if (!media) return fail(project, 'Không tìm thấy media');
+    if (!trackAcceptsMedia(track, media)) return fail(project, 'Track không tương thích với media');
+  }
   if (track.locked) return fail(project, 'Track đang khóa');
 
   if (!isFiniteNumber(clip.start) || !isFiniteNumber(clip.duration)) {
@@ -332,24 +472,40 @@ export function addClip(project: Project, clip: Clip): OpResult {
   }
   const start = Math.max(0, clip.start);
   if (clip.duration < MIN_CLIP_DURATION - EPS) return fail(project, 'Clip quá ngắn');
-  if (clip.duration > media.duration + 1e-3) return fail(project, 'Clip vượt quá độ dài media');
-  if (clip.sourceIn < -EPS) return fail(project, 'sourceIn không hợp lệ');
-  const sourceOut = clip.sourceIn + clip.duration;
-  if (sourceOut > media.duration + 1e-3) return fail(project, 'Vượt quá nguồn media');
   if (hasOverlap(project, clip.trackId, start, clip.duration)) {
     return fail(project, 'Clip chồng lên clip khác trên cùng track');
   }
-  const normalized: Clip = {
-    ...clip,
-    start,
-    sourceIn: Math.max(0, clip.sourceIn),
-    sourceOut,
-    volume: clamp(clip.volume, 0, 1),
-    opacity: clamp(clip.opacity, 0, 1),
-    scale: Number.isFinite(clip.scale) && clip.scale > 0 ? clip.scale : 1,
-    x: Number.isFinite(clip.x) ? clip.x : 0,
-    y: Number.isFinite(clip.y) ? clip.y : 0,
-  };
+  let normalized: Clip;
+  if (isText) {
+    normalized = clampTextClip(
+      {
+        ...clip,
+        kind: 'text',
+        mediaId: undefined,
+        start,
+        volume: 1,
+      },
+      project.canvas,
+    );
+  } else {
+    const media = getMedia(project, clip.mediaId as string)!;
+    if (clip.duration > media.duration + 1e-3) return fail(project, 'Clip vượt quá độ dài media');
+    if (clip.sourceIn < -EPS) return fail(project, 'sourceIn không hợp lệ');
+    const sourceOut = clip.sourceIn + clip.duration;
+    if (sourceOut > media.duration + 1e-3) return fail(project, 'Vượt quá nguồn media');
+    normalized = {
+      ...clip,
+      kind: 'media',
+      start,
+      sourceIn: Math.max(0, clip.sourceIn),
+      sourceOut,
+      volume: clamp(clip.volume, 0, 1),
+      opacity: clamp(clip.opacity, 0, 1),
+      scale: Number.isFinite(clip.scale) && clip.scale > 0 ? clip.scale : 1,
+      x: Number.isFinite(clip.x) ? clip.x : 0,
+      y: Number.isFinite(clip.y) ? clip.y : 0,
+    };
+  }
   return ok(touch({ ...project, clips: [...project.clips, normalized] }), normalized.id);
 }
 
@@ -365,10 +521,14 @@ export function moveClip(
   if (srcTrack?.locked) return fail(project, 'Track đang khóa');
   const targetTrack = getTrack(project, trackId);
   if (!targetTrack) return fail(project, 'Không tìm thấy track đích');
-  const media = getMedia(project, clip.mediaId);
-  if (!media) return fail(project, 'Không tìm thấy media');
-  if (!trackAcceptsMedia(targetTrack, media)) {
-    return fail(project, 'Track đích không tương thích với media');
+  if (isTextClip(clip)) {
+    if (targetTrack.kind !== 'text') return fail(project, 'Track đích không nhận clip chữ');
+  } else {
+    const media = clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
+    if (!media) return fail(project, 'Không tìm thấy media');
+    if (!trackAcceptsMedia(targetTrack, media)) {
+      return fail(project, 'Track đích không tương thích với media');
+    }
   }
   if (targetTrack.locked) return fail(project, 'Track đích đang khóa');
 
@@ -387,13 +547,14 @@ export function trimClipStart(project: Project, clipId: string, newStart: number
   if (!clip) return fail(project, 'Không tìm thấy clip');
   const track = getTrack(project, clip.trackId);
   if (track?.locked) return fail(project, 'Track đang khóa');
-  const media = getMedia(project, clip.mediaId);
-  if (!media) return fail(project, 'Không tìm thấy media');
+  const text = isTextClip(clip);
+  const media = text ? undefined : clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
+  if (!text && !media) return fail(project, 'Không tìm thấy media');
 
   const end = clipEnd(clip);
   const { prevEnd } = neighborBounds(project, clip);
   // Extending left is limited by sourceIn reaching 0, timeline 0 and previous clip.
-  const lower = Math.max(0, clip.start - clip.sourceIn, prevEnd);
+  const lower = text ? Math.max(0, prevEnd) : Math.max(0, clip.start - clip.sourceIn, prevEnd);
   const upper = end - MIN_CLIP_DURATION;
   if (upper < lower - EPS) return fail(project, 'Không đủ chỗ để cắt đầu clip');
   const wanted = Number.isFinite(newStart) ? newStart : clip.start;
@@ -403,13 +564,13 @@ export function trimClipStart(project: Project, clipId: string, newStart: number
   const delta = clamped - clip.start;
   const duration = end - clamped;
   const sourceIn = clip.sourceIn + delta;
-  if (sourceIn < -1e-3) return fail(project, 'Vượt quá biên nguồn media');
+  if (!text && sourceIn < -1e-3) return fail(project, 'Vượt quá biên nguồn media');
   const updated: Clip = {
     ...clip,
     start: clamped,
     duration,
-    sourceIn: Math.max(0, sourceIn),
-    sourceOut: clip.sourceOut,
+    sourceIn: text ? 0 : Math.max(0, sourceIn),
+    sourceOut: text ? duration : clip.sourceOut,
   };
   const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
   return ok(touch({ ...project, clips }), clipId);
@@ -420,12 +581,15 @@ export function trimClipEnd(project: Project, clipId: string, newEnd: number): O
   if (!clip) return fail(project, 'Không tìm thấy clip');
   const track = getTrack(project, clip.trackId);
   if (track?.locked) return fail(project, 'Track đang khóa');
-  const media = getMedia(project, clip.mediaId);
-  if (!media) return fail(project, 'Không tìm thấy media');
+  const text = isTextClip(clip);
+  const media = text ? undefined : clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
+  if (!text && !media) return fail(project, 'Không tìm thấy media');
 
   const { nextStart } = neighborBounds(project, clip);
   const lower = clip.start + MIN_CLIP_DURATION;
-  const sourceLimit = clip.start + Math.max(0, media.duration - clip.sourceIn);
+  const sourceLimit = text
+    ? Infinity
+    : clip.start + Math.max(0, (media as MediaAsset).duration - clip.sourceIn);
   const upper = Math.min(nextStart, sourceLimit);
   if (upper < lower - EPS) return fail(project, 'Không đủ chỗ để kéo dài clip');
   const wanted = Number.isFinite(newEnd) ? newEnd : clipEnd(clip);
@@ -436,7 +600,8 @@ export function trimClipEnd(project: Project, clipId: string, newEnd: number): O
   const updated: Clip = {
     ...clip,
     duration,
-    sourceOut: clip.sourceIn + duration,
+    sourceIn: text ? 0 : clip.sourceIn,
+    sourceOut: text ? duration : clip.sourceIn + duration,
   };
   const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
   return ok(touch({ ...project, clips }), clipId);
@@ -455,9 +620,10 @@ export function setClipSourceRange(
 ): OpResult {
   const clip = getClip(project, clipId);
   if (!clip) return fail(project, 'Không tìm thấy clip');
+  if (isTextClip(clip)) return fail(project, 'Clip chữ không có nguồn media');
   const track = getTrack(project, clip.trackId);
   if (track?.locked) return fail(project, 'Track đang khóa');
-  const media = getMedia(project, clip.mediaId);
+  const media = clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
   if (!media) return fail(project, 'Không tìm thấy media');
   const { nextStart } = neighborBounds(project, clip);
 
@@ -509,16 +675,28 @@ export function splitClip(project: Project, clipId: string, atTime: number): OpR
   if (leftDur < MIN_CLIP_DURATION - EPS || rightDur < MIN_CLIP_DURATION - EPS) {
     return fail(project, 'Vị trí tách quá gần mép clip');
   }
+  const text = isTextClip(clip);
   const sourceSplit = clip.sourceIn + leftDur;
-  const left: Clip = { ...clip, duration: leftDur, sourceOut: sourceSplit };
-  const right: Clip = {
-    ...clip,
-    id: newId('clip'),
-    start: atTime,
-    duration: rightDur,
-    sourceIn: sourceSplit,
-    sourceOut: clip.sourceOut,
-  };
+  const left: Clip = text
+    ? { ...clip, duration: leftDur, sourceIn: 0, sourceOut: leftDur }
+    : { ...clip, duration: leftDur, sourceOut: sourceSplit };
+  const right: Clip = text
+    ? {
+        ...clip,
+        id: newId('clip'),
+        start: atTime,
+        duration: rightDur,
+        sourceIn: 0,
+        sourceOut: rightDur,
+      }
+    : {
+        ...clip,
+        id: newId('clip'),
+        start: atTime,
+        duration: rightDur,
+        sourceIn: sourceSplit,
+        sourceOut: clip.sourceOut,
+      };
   const clips = project.clips.flatMap((c) => (c.id === clipId ? [left, right] : [c]));
   return ok(touch({ ...project, clips }), right.id);
 }
@@ -537,8 +715,10 @@ export function duplicateClip(project: Project, clipId: string): OpResult {
   if (!clip) return fail(project, 'Không tìm thấy clip');
   const track = getTrack(project, clip.trackId);
   if (track?.locked) return fail(project, 'Track đang khóa');
-  const media = getMedia(project, clip.mediaId);
-  if (!media) return fail(project, 'Không tìm thấy media');
+  if (!isTextClip(clip)) {
+    const media = clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
+    if (!media) return fail(project, 'Không tìm thấy media');
+  }
 
   // Deterministically place the copy in the first free gap after the source clip.
   let start = clipEnd(clip);
@@ -559,12 +739,8 @@ export function duplicateClip(project: Project, clipId: string): OpResult {
   return ok(touch({ ...project, clips: [...project.clips, copy] }), copy.id);
 }
 
-/** Updates presentation properties (volume/opacity/scale/position). */
-export function updateClip(
-  project: Project,
-  clipId: string,
-  patch: Partial<Pick<Clip, 'volume' | 'opacity' | 'scale' | 'x' | 'y'>>,
-): OpResult {
+/** Updates presentation properties (volume/opacity/scale/position and text style). */
+export function updateClip(project: Project, clipId: string, patch: ClipPatch): OpResult {
   const clip = getClip(project, clipId);
   if (!clip) return fail(project, 'Không tìm thấy clip');
   const track = getTrack(project, clip.trackId);
@@ -583,6 +759,30 @@ export function updateClip(
     x: patch.x !== undefined && Number.isFinite(patch.x) ? patch.x : clip.x,
     y: patch.y !== undefined && Number.isFinite(patch.y) ? patch.y : clip.y,
   };
+  if (typeof patch.text === 'string') updated.text = patch.text;
+  if (typeof patch.fontFamily === 'string' && patch.fontFamily.trim()) {
+    updated.fontFamily = patch.fontFamily;
+  }
+  if (patch.fontSize !== undefined && Number.isFinite(patch.fontSize)) {
+    updated.fontSize = clamp(patch.fontSize, 8, 400);
+  }
+  if (typeof patch.color === 'string' && patch.color) updated.color = patch.color;
+  if (typeof patch.outlineColor === 'string' && patch.outlineColor) {
+    updated.outlineColor = patch.outlineColor;
+  }
+  if (patch.outlineWidth !== undefined && Number.isFinite(patch.outlineWidth)) {
+    updated.outlineWidth = clamp(patch.outlineWidth, 0, 50);
+  }
+  if (typeof patch.backgroundColor === 'string' && patch.backgroundColor) {
+    updated.backgroundColor = patch.backgroundColor;
+  }
+  if (patch.backgroundOpacity !== undefined && Number.isFinite(patch.backgroundOpacity)) {
+    updated.backgroundOpacity = clamp(patch.backgroundOpacity, 0, 1);
+  }
+  if (typeof patch.bold === 'boolean') updated.bold = patch.bold;
+  if (patch.align === 'left' || patch.align === 'center' || patch.align === 'right') {
+    updated.align = patch.align;
+  }
   const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
   return ok(touch({ ...project, clips }), clipId);
 }
@@ -702,7 +902,7 @@ function validateTrack(raw: unknown): Track {
   if (!raw || typeof raw !== 'object') throw new Error('Track không hợp lệ');
   const t = raw as Record<string, unknown>;
   if (typeof t.id !== 'string' || !t.id) throw new Error('Track thiếu id');
-  if (t.kind !== 'video' && t.kind !== 'audio') {
+  if (t.kind !== 'video' && t.kind !== 'audio' && t.kind !== 'text') {
     throw new Error(`Track kind không hợp lệ: ${String(t.kind)}`);
   }
   if (typeof t.name !== 'string') throw new Error('Track thiếu name');
@@ -718,15 +918,33 @@ function validateTrack(raw: unknown): Track {
   };
 }
 
-function validateClip(raw: unknown, mediaIds: Set<string>, trackIds: Map<string, TrackKind>): Clip {
+function validateClip(
+  raw: unknown,
+  mediaIds: Set<string>,
+  tracks: Map<string, Track>,
+  canvas: CanvasSettings,
+): Clip {
   if (!raw || typeof raw !== 'object') throw new Error('Clip không hợp lệ');
   const c = raw as Record<string, unknown>;
   if (typeof c.id !== 'string' || !c.id) throw new Error('Clip thiếu id');
-  if (typeof c.mediaId !== 'string' || !mediaIds.has(c.mediaId)) {
-    throw new Error('Clip tham chiếu media không tồn tại');
-  }
-  if (typeof c.trackId !== 'string' || !trackIds.has(c.trackId)) {
+  if (typeof c.trackId !== 'string' || !tracks.has(c.trackId)) {
     throw new Error('Clip tham chiếu track không tồn tại');
+  }
+  if (c.kind !== undefined && c.kind !== 'media' && c.kind !== 'text') {
+    throw new Error(`Clip kind không hợp lệ: ${String(c.kind)}`);
+  }
+  const track = tracks.get(c.trackId)!;
+  const isText = c.kind === 'text' || (track.kind === 'text' && c.kind !== 'media');
+  if (isText) {
+    if (track.kind !== 'text') throw new Error('Clip chữ phải nằm trên track chữ');
+    if (c.mediaId !== undefined && typeof c.mediaId !== 'string') {
+      throw new Error('Clip mediaId không hợp lệ');
+    }
+  } else {
+    if (typeof c.mediaId !== 'string' || !mediaIds.has(c.mediaId)) {
+      throw new Error('Clip tham chiếu media không tồn tại');
+    }
+    if (track.kind === 'text') throw new Error('Track chữ không nhận clip media');
   }
   for (const key of [
     'start',
@@ -749,9 +967,10 @@ function validateClip(raw: unknown, mediaIds: Set<string>, trackIds: Map<string,
   if (duration <= 0) throw new Error('Clip duration phải dương');
   if (sourceIn < -EPS) throw new Error('Clip sourceIn âm');
   if (sourceOut < sourceIn - EPS) throw new Error('Clip sourceOut nhỏ hơn sourceIn');
-  return {
+  const base: Clip = {
     id: c.id,
-    mediaId: c.mediaId,
+    kind: isText ? 'text' : 'media',
+    ...(typeof c.mediaId === 'string' && !isText ? { mediaId: c.mediaId } : {}),
     trackId: c.trackId,
     start,
     duration,
@@ -763,6 +982,25 @@ function validateClip(raw: unknown, mediaIds: Set<string>, trackIds: Map<string,
     x: c.x as number,
     y: c.y as number,
   };
+  if (isText) {
+    return clampTextClip(
+      {
+        ...base,
+        text: typeof c.text === 'string' ? c.text : '',
+        fontFamily: typeof c.fontFamily === 'string' ? c.fontFamily : undefined,
+        fontSize: isFiniteNumber(c.fontSize) ? c.fontSize : undefined,
+        color: typeof c.color === 'string' ? c.color : undefined,
+        outlineColor: typeof c.outlineColor === 'string' ? c.outlineColor : undefined,
+        outlineWidth: isFiniteNumber(c.outlineWidth) ? c.outlineWidth : undefined,
+        backgroundColor: typeof c.backgroundColor === 'string' ? c.backgroundColor : undefined,
+        backgroundOpacity: isFiniteNumber(c.backgroundOpacity) ? c.backgroundOpacity : undefined,
+        bold: typeof c.bold === 'boolean' ? c.bold : false,
+        align: c.align === 'left' || c.align === 'center' || c.align === 'right' ? c.align : undefined,
+      },
+      canvas,
+    );
+  }
+  return base;
 }
 
 export function deserializeProject(input: string | unknown): Project {
@@ -778,7 +1016,8 @@ export function deserializeProject(input: string | unknown): Project {
   }
   if (!raw || typeof raw !== 'object') throw new Error('Dữ liệu dự án không hợp lệ');
   const p = raw as Record<string, unknown>;
-  if (p.schemaVersion !== PROJECT_SCHEMA_VERSION) {
+  const version = p.schemaVersion === 1 ? 1 : p.schemaVersion === PROJECT_SCHEMA_VERSION ? 2 : null;
+  if (version === null) {
     throw new Error(
       `Phiên bản schema dự án không được hỗ trợ: ${String(p.schemaVersion)} (cần ${PROJECT_SCHEMA_VERSION})`,
     );
@@ -795,33 +1034,43 @@ export function deserializeProject(input: string | unknown): Project {
       throw new Error(`Canvas ${key} không hợp lệ`);
     }
   }
+  const canvas: CanvasSettings = {
+    width: canvasRaw.width as number,
+    height: canvasRaw.height as number,
+    fps: canvasRaw.fps as number,
+  };
   if (!Array.isArray(p.media)) throw new Error('Danh sách media không hợp lệ');
   if (!Array.isArray(p.tracks)) throw new Error('Danh sách track không hợp lệ');
   if (!Array.isArray(p.clips)) throw new Error('Danh sách clip không hợp lệ');
 
   const media = p.media.map(validateMedia);
-  const tracks = p.tracks.map(validateTrack);
   const mediaIds = new Set<string>();
   for (const m of media) {
     if (mediaIds.has(m.id)) throw new Error(`Media id trùng: ${m.id}`);
     mediaIds.add(m.id);
   }
-  const trackIds = new Map<string, TrackKind>();
+  let tracks = p.tracks.map(validateTrack);
+  if (version === 1 && !tracks.some((t) => t.kind === 'text')) {
+    // Migration v1 -> v2: add the default text track T1 above V2.
+    tracks = [{ id: 'T1', kind: 'text', name: 'T1', locked: false, muted: false }, ...tracks];
+  }
+  const trackIds = new Map<string, Track>();
   for (const t of tracks) {
     if (trackIds.has(t.id)) throw new Error(`Track id trùng: ${t.id}`);
-    trackIds.set(t.id, t.kind);
+    trackIds.set(t.id, t);
   }
-  const clips = p.clips.map((c) => validateClip(c, mediaIds, trackIds));
+  const clips = p.clips.map((c) => validateClip(c, mediaIds, trackIds, canvas));
   const clipIds = new Set<string>();
   for (const c of clips) {
     if (clipIds.has(c.id)) throw new Error(`Clip id trùng: ${c.id}`);
     clipIds.add(c.id);
   }
-  // Validate track compatibility for every clip.
+  // Validate track compatibility for every media clip.
   const mediaById = new Map(media.map((m) => [m.id, m]));
   for (const c of clips) {
-    const track = tracks.find((t) => t.id === c.trackId)!;
-    const asset = mediaById.get(c.mediaId)!;
+    if (isTextClip(c)) continue;
+    const track = trackIds.get(c.trackId)!;
+    const asset = mediaById.get(c.mediaId as string)!;
     if (!trackAcceptsMedia(track, asset)) {
       throw new Error('Clip không tương thích với track');
     }
@@ -833,11 +1082,7 @@ export function deserializeProject(input: string | unknown): Project {
     name: p.name,
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,
-    canvas: {
-      width: canvasRaw.width as number,
-      height: canvasRaw.height as number,
-      fps: canvasRaw.fps as number,
-    },
+    canvas,
     media,
     tracks,
     clips,

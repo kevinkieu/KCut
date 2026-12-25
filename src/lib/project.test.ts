@@ -3,6 +3,7 @@ import {
   addClip,
   addMedia,
   clipAtTime,
+  defaultTextClip,
   clipsAtTime,
   clipsOnTrack,
   createProject,
@@ -94,20 +95,132 @@ function withClip(p: Project, clip: Clip): Project {
 }
 
 describe('createProject', () => {
-  it('creates schema v1 with 1920x1080@30 and V2/V1/A1 tracks', () => {
+  it('creates schema v2 with 1920x1080@30 and T1/V2/V1/A1 tracks', () => {
     const p = createProject('Demo', new Date('2026-01-01T00:00:00Z'), 'p1');
-    expect(p.schemaVersion).toBe(1);
+    expect(p.schemaVersion).toBe(2);
     expect(p.id).toBe('p1');
     expect(p.name).toBe('Demo');
     expect(p.canvas).toEqual({ width: 1920, height: 1080, fps: 30 });
     expect(p.media).toEqual([]);
     expect(p.clips).toEqual([]);
     expect(p.tracks.map((t) => [t.id, t.kind, t.name])).toEqual([
+      ['T1', 'text', 'T1'],
       ['V2', 'video', 'V2'],
       ['V1', 'video', 'V1'],
       ['A1', 'audio', 'A1'],
     ]);
     expect(p.tracks.every((t) => !t.locked && !t.muted)).toBe(true);
+  });
+});
+
+describe('text clips', () => {
+  function withText(p: Project, overrides: Partial<Clip> = {}): { project: Project; clipId: string } {
+    const draft = defaultTextClip('T1', 1, p.canvas, { text: 'Xin chào', ...overrides });
+    const r = addClip(p, draft);
+    expect(r.ok, r.error).toBe(true);
+    return { project: r.project, clipId: r.clipId! };
+  }
+
+  it('creates a text clip with subtitle defaults and no media requirement', () => {
+    const p = createProject('Text', new Date('2026-01-01T00:00:00Z'), 'p-text');
+    const draft = defaultTextClip('T1', 0, p.canvas, { text: 'Xin chào\nViệt Nam' });
+    expect(draft.kind).toBe('text');
+    expect(draft.mediaId).toBeUndefined();
+    expect(draft.fontFamily).toBe('DejaVu Sans');
+    expect(draft.fontSize).toBe(48);
+    expect(draft.color).toBe('#ffffff');
+    expect(draft.outlineColor).toBe('#000000');
+    expect(draft.align).toBe('center');
+    expect(draft.y).toBe(420);
+    expect(draft.x).toBe(0);
+    expect(draft.duration).toBe(3);
+    const r = addClip(p, draft);
+    expect(r.ok, r.error).toBe(true);
+    expect(r.project.clips).toHaveLength(1);
+    expect(r.project.clips[0].text).toBe('Xin chào\nViệt Nam');
+  });
+
+  it('supports add/move/trim/split/duplicate/delete and rejects overlap', () => {
+    const p0 = createProject('Text', new Date('2026-01-01T00:00:00Z'), 'p-text2');
+    const a = withText(p0, { id: 't1', start: 1, duration: 3 });
+    let p = a.project;
+
+    // Reject overlap on the same text track and reject video/audio tracks.
+    const overlap = addClip(p, defaultTextClip('T1', 2, p.canvas, { id: 't-overlap', text: 'Trùng' }));
+    expect(overlap.ok).toBe(false);
+    const wrongTrack = addClip(p, defaultTextClip('V1', 5, p.canvas, { id: 't-wrong', text: 'Sai' }));
+    expect(wrongTrack.ok).toBe(false);
+
+    // Move forward, trim start/end.
+    let r = moveClip(p, 't1', 'T1', 2);
+    expect(r.ok).toBe(true);
+    p = r.project;
+    r = trimClipStart(p, 't1', 3);
+    expect(r.ok).toBe(true);
+    p = r.project;
+    expect(getClip(p, 't1')!.start).toBe(3);
+    expect(getClip(p, 't1')!.duration).toBeCloseTo(2);
+    r = trimClipEnd(p, 't1', 6);
+    expect(r.ok).toBe(true);
+    p = r.project;
+    expect(getClip(p, 't1')!.duration).toBeCloseTo(3);
+
+    // Split copies text fields to both halves.
+    r = splitClip(p, 't1', 4.5);
+    expect(r.ok).toBe(true);
+    p = r.project;
+    expect(p.clips).toHaveLength(2);
+    expect(p.clips.every((c) => c.text === 'Xin chào' && c.kind === 'text')).toBe(true);
+    const right = p.clips.find((c) => c.id !== 't1')!;
+    expect(right.start).toBe(4.5);
+
+    // Move the right half to a free gap, then duplicate and delete.
+    r = moveClip(p, right.id, 'T1', 10);
+    expect(r.ok).toBe(true);
+    p = r.project;
+    r = duplicateClip(p, 't1');
+    expect(r.ok).toBe(true);
+    p = r.project;
+    expect(p.clips).toHaveLength(3);
+    expect(getClip(p, r.clipId!)!.kind).toBe('text');
+    r = deleteClip(p, 't1');
+    expect(r.ok).toBe(true);
+    expect(r.project.clips.some((c) => c.id === 't1')).toBe(false);
+  });
+
+  it('updateClip clamps text style fields', () => {
+    const p0 = createProject('Text', new Date('2026-01-01T00:00:00Z'), 'p-text3');
+    const { project, clipId } = withText(p0, { id: 't1' });
+    const r = updateClip(project, clipId, {
+      text: 'Dòng 1\nDòng 2',
+      fontFamily: 'Liberation Sans',
+      fontSize: 9999,
+      color: '#ff0000',
+      outlineColor: '#00ff00',
+      outlineWidth: 99,
+      backgroundColor: '#0000ff',
+      backgroundOpacity: 2,
+      bold: true,
+      align: 'right',
+      x: 120,
+      y: -40,
+      opacity: 0.5,
+    });
+    expect(r.ok).toBe(true);
+    const c = getClip(r.project, clipId)!;
+    expect(c.text).toBe('Dòng 1\nDòng 2');
+    expect(c.fontFamily).toBe('Liberation Sans');
+    expect(c.fontSize).toBe(400);
+    expect(c.color).toBe('#ff0000');
+    expect(c.outlineColor).toBe('#00ff00');
+    expect(c.outlineWidth).toBe(50);
+    expect(c.backgroundColor).toBe('#0000ff');
+    expect(c.backgroundOpacity).toBe(1);
+    expect(c.bold).toBe(true);
+    expect(c.align).toBe('right');
+    expect(c.x).toBe(120);
+    expect(c.y).toBe(-40);
+    expect(c.opacity).toBe(0.5);
   });
 });
 
@@ -411,13 +524,71 @@ describe('serialize / deserialize', () => {
     const json = serializeProject(p);
     const back = deserializeProject(json);
     expect(back).toEqual(p);
-    expect(back.schemaVersion).toBe(1);
+    expect(back.schemaVersion).toBe(2);
+  });
+
+  it('round-trips a project with text clips', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1' }));
+    const draft = defaultTextClip('T1', 1, p.canvas, {
+      id: 't1',
+      text: 'Xin chào\nViệt Nam',
+      bold: true,
+      color: '#ffe066',
+      outlineWidth: 4,
+      backgroundOpacity: 0.5,
+      align: 'left',
+      x: 50,
+      y: 300,
+      opacity: 0.8,
+    });
+    const added = addClip(p, draft);
+    expect(added.ok, added.error).toBe(true);
+    p = added.project;
+    const json = serializeProject(p);
+    const back = deserializeProject(json);
+    expect(back).toEqual(p);
+    expect(back.schemaVersion).toBe(2);
+    const text = back.clips.find((c) => c.id === 't1')!;
+    expect(text.kind).toBe('text');
+    expect(text.mediaId).toBeUndefined();
+    expect(text.text).toBe('Xin chào\nViệt Nam');
+  });
+
+  it('migrates a v1 project to v2 by adding an empty T1 text track', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', start: 1, duration: 3 }));
+    const v2 = JSON.parse(serializeProject(p));
+    const v1 = {
+      ...v2,
+      schemaVersion: 1,
+      tracks: v2.tracks.filter((t: { kind: string }) => t.kind !== 'text'),
+      clips: v2.clips.map((c: Record<string, unknown>) => {
+        const { kind, ...rest } = c;
+        void kind;
+        return rest;
+      }),
+    };
+    const migrated = deserializeProject(JSON.stringify(v1));
+    expect(migrated.schemaVersion).toBe(2);
+    expect(migrated.tracks.map((t) => [t.id, t.kind])).toEqual([
+      ['T1', 'text'],
+      ['V2', 'video'],
+      ['V1', 'video'],
+      ['A1', 'audio'],
+    ]);
+    expect(migrated.clips).toHaveLength(1);
+    expect(migrated.clips[0].id).toBe('c1');
+    expect(migrated.clips[0].mediaId).toBe('m-video');
+    expect(migrated.clips[0].kind).toBe('media');
+    // A migrated project can be serialized and loaded again unchanged.
+    expect(deserializeProject(serializeProject(migrated))).toEqual(migrated);
   });
 
   it('rejects invalid schema version, bad JSON and dangling references', () => {
     const p = baseProject();
     const obj = JSON.parse(serializeProject(p));
-    expect(() => deserializeProject(JSON.stringify({ ...obj, schemaVersion: 2 }))).toThrow(/schema/i);
+    expect(() => deserializeProject(JSON.stringify({ ...obj, schemaVersion: 3 }))).toThrow(/schema/i);
     expect(() => deserializeProject('{bad json')).toThrow(/JSON/);
     expect(() =>
       deserializeProject(

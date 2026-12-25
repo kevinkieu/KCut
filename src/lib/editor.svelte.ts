@@ -1,7 +1,8 @@
 // Editor state: Svelte 5 runes wrapper around the pure project model + history.
 import * as P from './project';
-import type { Clip, MediaAsset, OpResult, Project, Track } from './project';
+import type { Clip, ClipPatch, MediaAsset, OpResult, Project, Track } from './project';
 import type { ProbeMediaResult, WaveformPeaks } from '../global';
+import { parseSrt } from './srt';
 
 const EPS = 1e-6;
 const HISTORY_LIMIT = 100;
@@ -537,11 +538,90 @@ export class Editor {
     return this.applyResult(P.setClipSourceRange(this.project, clipId, sourceIn, sourceOut));
   }
 
-  updateClipProps(
-    clipId: string,
-    patch: Partial<Pick<Clip, 'volume' | 'opacity' | 'scale' | 'x' | 'y'>>,
-  ): boolean {
+  updateClipProps(clipId: string, patch: ClipPatch): boolean {
     return this.applyResult(P.updateClip(this.project, clipId, patch));
+  }
+
+  // ----- text clips & SRT subtitles -----
+
+  textTrack(): Track | undefined {
+    return P.getTrack(this.project, 'T1') ?? this.project.tracks.find((t) => t.kind === 'text');
+  }
+
+  addTextClip(): boolean {
+    const track = this.textTrack();
+    if (!track) {
+      this.toast('Không có track chữ');
+      return false;
+    }
+    if (track.locked) {
+      this.toast(`Track ${track.name} đang khóa`);
+      return false;
+    }
+    const start = P.findFreeStart(this.project, track.id, this.playhead, P.DEFAULT_TEXT_DURATION);
+    const draft = P.defaultTextClip(track.id, start, this.project.canvas, {
+      text: 'Văn bản mới',
+    });
+    const res = P.addClip(this.project, draft);
+    if (!this.applyResult(res)) return false;
+    this.selectedClipId = res.clipId ?? draft.id;
+    return true;
+  }
+
+  importSrtContent(
+    content: string,
+    sourceName = '',
+  ): { imported: number; skipped: number; overlapping: number } {
+    const parsed = parseSrt(content);
+    const track = this.textTrack();
+    if (!track) {
+      this.toast('Không có track chữ');
+      return { imported: 0, skipped: parsed.skipped, overlapping: parsed.overlapping };
+    }
+    if (track.locked) {
+      this.toast(`Track ${track.name} đang khóa`);
+      return { imported: 0, skipped: parsed.skipped, overlapping: parsed.overlapping };
+    }
+    let next = this.project;
+    let imported = 0;
+    let skipped = parsed.skipped;
+    let firstId: string | null = null;
+    for (const cue of parsed.cues) {
+      const duration = Math.max(P.MIN_CLIP_DURATION, cue.end - cue.start);
+      const start = P.findFreeStart(next, track.id, Math.max(0, cue.start), duration);
+      const draft = P.defaultTextClip(track.id, start, next.canvas, {
+        text: cue.text,
+        duration,
+      });
+      const res = P.addClip(next, draft);
+      if (!res.ok) {
+        skipped += 1;
+        continue;
+      }
+      next = res.project;
+      if (!firstId) firstId = res.clipId ?? draft.id;
+      imported += 1;
+    }
+    if (imported > 0) {
+      this.applyProject(next);
+      if (firstId) this.selectedClipId = firstId;
+    }
+    const parts: string[] = [];
+    if (sourceName) parts.push(`Phụ đề ${sourceName}:`);
+    parts.push(`Đã nhập ${imported} phụ đề, bỏ qua ${skipped}`);
+    if (parsed.overlapping > 0) parts.push(`· điều chỉnh ${parsed.overlapping} cue chồng nhau`);
+    this.toast(parts.join(' '));
+    return { imported, skipped, overlapping: parsed.overlapping };
+  }
+
+  async importSrtDialog(): Promise<void> {
+    const res = await window.kcut.openSrtDialog();
+    if (!res) return;
+    if ('error' in res) {
+      this.toast(`Không đọc được tệp SRT: ${res.error}`);
+      return;
+    }
+    this.importSrtContent(res.content, res.name);
   }
 
   setClipStart(clipId: string, start: number): boolean {

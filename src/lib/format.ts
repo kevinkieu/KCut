@@ -26,6 +26,7 @@ export function kindLabel(kind: 'video' | 'image' | 'audio'): string {
 }
 
 export function trackRoleLabel(trackId: string): string {
+  if (trackId === 'T1') return 'Chữ';
   if (trackId === 'V2') return 'Lớp phủ';
   if (trackId === 'V1') return 'Chính';
   if (trackId === 'A1') return 'Âm thanh';
