@@ -208,7 +208,7 @@ function extractFrame(timeSec, filePath = outPath) {
     for (let i = 0; i < row.length; i++) rsum += row[i];
   }
   const regionMean = rsum / region.length;
-  return { mean, region, regionMean };
+  return { mean, region, regionMean, buf };
 }
 
 // Overlay window is 0.5s..1.7s (over main-a); gap is 2.0s..3.5s.
@@ -268,4 +268,142 @@ if (burnedSrtDiff < 300) fail(`SRT-imported cue not burned in (diff vs no-text=$
 pass(`SRT-imported cue burned into video (diff vs no-text=${burnedSrtDiff})`);
 
 console.log(`output: ${outPath}`);
+
+// =====================================================================
+// Slice 2B E2E: transitions (xfade/acrossfade), fades and clip speed.
+// =====================================================================
+function makeProject2B(withTransition) {
+  const ts = new Date().toISOString();
+  const media = [
+    { id: 'm-main-a', path: mainA, name: 'main-a.mp4', kind: 'video', duration: 10, width: 1920, height: 1080, hasAudio: true },
+    { id: 'm-main-b', path: mainB, name: 'main-b.mp4', kind: 'video', duration: 10, width: 1920, height: 1080, hasAudio: true },
+  ];
+  return {
+    schemaVersion: 2,
+    id: 'proj-2b',
+    name: '2B E2E',
+    createdAt: ts,
+    updatedAt: ts,
+    canvas: { width: 1920, height: 1080, fps: 30 },
+    media,
+    tracks: [
+      { id: 'T1', kind: 'text', name: 'T1', locked: false, muted: false },
+      { id: 'V2', kind: 'video', name: 'V2', locked: false, muted: false },
+      { id: 'V1', kind: 'video', name: 'V1', locked: false, muted: false },
+      { id: 'A1', kind: 'audio', name: 'A1', locked: false, muted: false },
+    ],
+    clips: [
+      // A: smptebars 0..2s, fades, and a 1s crossfade into B.
+      { id: 'a', kind: 'media', mediaId: 'm-main-b', trackId: 'V1', start: 0, duration: 2, sourceIn: 0, sourceOut: 2, volume: 1, opacity: 1, scale: 1, x: 0, y: 0, speed: 1, fadeIn: 0.4, fadeOut: 0.3, transitionToNext: withTransition ? 1 : 0 },
+      // B: 2x speed, timeline 2..4s, source span 4s.
+      { id: 'b', kind: 'media', mediaId: 'm-main-a', trackId: 'V1', start: 2, duration: 2, sourceIn: 0, sourceOut: 4, volume: 1, opacity: 1, scale: 1, x: 0, y: 0, speed: 2, fadeIn: 0, fadeOut: 0, transitionToNext: 0 },
+      // C: 0.5x speed, timeline 4..6s, source span 1s (3..4).
+      { id: 'c', kind: 'media', mediaId: 'm-main-a', trackId: 'V1', start: 4, duration: 2, sourceIn: 3, sourceOut: 4, volume: 1, opacity: 1, scale: 1, x: 0, y: 0, speed: 0.5, fadeIn: 0, fadeOut: 0, transitionToNext: 0 },
+    ],
+  };
+}
+
+const project2B = makeProject2B(true);
+const control2B = makeProject2B(false);
+const TIMELINE_2B = 6;
+const errs2B = validateTimelineExport(project2B, (p) => existsSync(p));
+if (errs2B.length) fail(`2B validation failed: ${errs2B.join(' | ')}`);
+const graph2B = buildExportGraph(project2B, { preset: '1080p', encoder: 'libx264' });
+const fc2B = graph2B.filterComplex;
+if (!fc2B.includes('xfade=transition=fade:duration=1:offset=1')) fail('missing xfade offset/duration in 2B graph');
+if (!fc2B.includes('acrossfade=d=1')) fail('missing acrossfade in 2B video audio graph');
+if (!fc2B.includes('atempo=2') || !fc2B.includes('atempo=0.5')) fail('missing atempo chain in 2B audio graph');
+if (!fc2B.includes('fade=t=in:st=0:d=0.4:color=black')) fail('missing fade-in filter in 2B video graph');
+if (!fc2B.includes('fade=t=out:st=1.7:d=0.3:color=black')) fail('missing fade-out filter in 2B video graph');
+pass('2B graph: xfade offset=1 duration=1, acrossfade, atempo=2/0.5, fades present');
+
+const out2B = path.join(samples, 'test-export-2b.mp4');
+const out2BControl = path.join(samples, 'test-export-2b-control.mp4');
+const exp2B = run(FFMPEG, [...graph2B.args, out2B], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+if (exp2B.status !== 0) {
+  console.error((exp2B.stderr || '').slice(-4000));
+  fail(`2B FFmpeg export failed with status ${exp2B.status}`);
+}
+const graph2BCtrl = buildExportGraph(control2B, { preset: '1080p', encoder: 'libx264' });
+const exp2BCtrl = run(FFMPEG, [...graph2BCtrl.args, out2BControl], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+if (exp2BCtrl.status !== 0) {
+  console.error((exp2BCtrl.stderr || '').slice(-4000));
+  fail(`2B control export failed with status ${exp2BCtrl.status}`);
+}
+pass('2B export + control export completed');
+
+const probe2B = run(FFPROBE, ['-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', out2B]);
+if (probe2B.status !== 0) fail(`2B ffprobe failed: ${probe2B.stderr}`);
+const info2B = JSON.parse(probe2B.stdout);
+const dur2B = Number(info2B.format?.duration);
+const vdur2B = Number(info2B.streams.find((s) => s.codec_type === 'video')?.duration);
+console.log(`2B ffprobe: format duration=${dur2B.toFixed(3)}s video stream duration=${vdur2B.toFixed(3)}s (timeline=${TIMELINE_2B}s)`);
+if (!Number.isFinite(dur2B) || Math.abs(dur2B - TIMELINE_2B) > 0.15) {
+  fail(`2B duration mismatch: got ${dur2B}, expected ${TIMELINE_2B}`);
+}
+if (!Number.isFinite(vdur2B) || Math.abs(vdur2B - TIMELINE_2B) > 0.15) {
+  fail(`2B video stream duration mismatch: got ${vdur2B}, expected ${TIMELINE_2B}`);
+}
+pass(`2B total duration matches timeline exactly (${dur2B.toFixed(3)}s vs ${TIMELINE_2B}s)`);
+
+function meanAbsDiff(a, b) {
+  const n = Math.min(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / n;
+}
+
+// Mid-transition frame @1.5s (window 1..2s): blend of pure A and pure B.
+const pureAFrame = extractFrame(1.5, out2BControl); // A only, source @1.5s
+const pureBFrame = extractFrame(2.5, out2BControl); // B only (2x), source @1.0s
+const blendFrame = extractFrame(1.5, out2B);
+const blendVsA = brightPixelDiff(blendFrame.buf, pureAFrame.buf, 30);
+const blendVsB = brightPixelDiff(blendFrame.buf, pureBFrame.buf, 30);
+const loMean = Math.min(pureAFrame.mean, pureBFrame.mean);
+const hiMean = Math.max(pureAFrame.mean, pureBFrame.mean);
+console.log(
+  `2B mid-transition @1.5s: mean A=${pureAFrame.mean.toFixed(2)} B=${pureBFrame.mean.toFixed(2)} ` +
+    `blend=${blendFrame.mean.toFixed(2)}; changedPixels vsA=${blendVsA} vsB=${blendVsB}`,
+);
+if (blendVsA < 2000 || blendVsB < 2000) fail('mid-transition frame is not a blend of both clips');
+if (!(blendFrame.mean > loMean - 0.5 && blendFrame.mean < hiMean + 0.5)) {
+  fail(`mid-transition brightness (${blendFrame.mean.toFixed(2)}) is not between pure frames (${loMean.toFixed(2)}..${hiMean.toFixed(2)})`);
+}
+pass(`mid-transition frame blends both clips (diff vsA=${blendVsA}, vsB=${blendVsB}; brightness between)`);
+
+// Fades: A fade-in 0.4s => early frame is scaled brightness; control fade-out => late frame dark.
+const aEarly = extractFrame(0.1, out2B);
+const aFull = extractFrame(0.6, out2B);
+console.log(`2B fade-in: mean@0.1s=${aEarly.mean.toFixed(2)} mean@0.6s=${aFull.mean.toFixed(2)}`);
+if (!(aEarly.mean < aFull.mean * 0.6)) fail(`fade-in not visible (${aEarly.mean.toFixed(2)} vs ${aFull.mean.toFixed(2)})`);
+pass(`fade-in darkens first frame (${aEarly.mean.toFixed(2)} vs ${aFull.mean.toFixed(2)})`);
+const aLate = extractFrame(1.9, out2BControl);
+console.log(`2B fade-out (control): mean@1.5s=${pureAFrame.mean.toFixed(2)} mean@1.9s=${aLate.mean.toFixed(2)}`);
+if (!(aLate.mean < pureAFrame.mean * 0.6)) fail(`fade-out not visible (${aLate.mean.toFixed(2)} vs ${pureAFrame.mean.toFixed(2)})`);
+pass(`fade-out darkens last frame (${aLate.mean.toFixed(2)} vs ${pureAFrame.mean.toFixed(2)})`);
+
+// Speed: compare exported frame with direct source frames at expected vs wrong source time.
+// B @2x: main export t=2.5s -> source (2.5 - (2 - 1)) * 2 = 3.0s.
+const bFrame = extractFrame(2.5, out2B);
+const srcBExpected = extractFrame(3.0, mainA);
+const srcBWrong = extractFrame(1.5, mainA);
+const bDiffExp = meanAbsDiff(bFrame.buf, srcBExpected.buf);
+const bDiffWrong = meanAbsDiff(bFrame.buf, srcBWrong.buf);
+console.log(`2B speed 2x @2.5s: meanAbsDiff vs source@3.0=${bDiffExp.toFixed(2)} vs source@1.5=${bDiffWrong.toFixed(2)}`);
+if (!(bDiffExp < 12 && bDiffExp < bDiffWrong)) {
+  fail(`2x speed frame does not match expected source time (${bDiffExp.toFixed(2)} vs ${bDiffWrong.toFixed(2)})`);
+}
+pass(`2x speed clip samples source 2x faster (diff ${bDiffExp.toFixed(2)} < ${bDiffWrong.toFixed(2)})`);
+// C @0.5x: main export t=5.0s -> source 3 + (5 - 4) * 0.5 = 3.5s (1x would be 4.0s).
+const cFrame = extractFrame(5.0, out2B);
+const srcCExpected = extractFrame(3.5, mainA);
+const srcCWrong = extractFrame(4.0, mainA);
+const cDiffExp = meanAbsDiff(cFrame.buf, srcCExpected.buf);
+const cDiffWrong = meanAbsDiff(cFrame.buf, srcCWrong.buf);
+console.log(`2B speed 0.5x @5.0s: meanAbsDiff vs source@3.5=${cDiffExp.toFixed(2)} vs source@4.0=${cDiffWrong.toFixed(2)}`);
+if (!(cDiffExp < 12 && cDiffExp < cDiffWrong)) {
+  fail(`0.5x speed frame does not match expected source time (${cDiffExp.toFixed(2)} vs ${cDiffWrong.toFixed(2)})`);
+}
+pass(`0.5x speed clip samples source at half speed (diff ${cDiffExp.toFixed(2)} < ${cDiffWrong.toFixed(2)})`);
+
 console.log('EXPORT E2E: PASS');

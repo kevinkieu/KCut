@@ -19,11 +19,18 @@ import {
   removeMedia,
   serializeProject,
   setClipSourceRange,
+  setClipSpeed,
   splitClip,
   trimClipEnd,
   trimClipStart,
   updateClip,
   updateTrack,
+  adjacentNextClip,
+  clipFadeIn,
+  clipFadeOut,
+  clipSpeed,
+  incomingTransitionDuration,
+  transitionDuration,
   type Clip,
   type MediaAsset,
   type Project,
@@ -598,5 +605,214 @@ describe('serialize / deserialize', () => {
     expect(() =>
       deserializeProject(JSON.stringify({ ...obj, media: [{ ...VIDEO, kind: 'bogus' }] })),
     ).toThrow(/kind/i);
+  });
+});
+
+describe('slice 2B: speed, fades and transitions', () => {
+  it('fills defaults for new clips and old project files', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1' }));
+    const c = getClip(p, 'c1')!;
+    expect(c.speed).toBe(1);
+    expect(c.fadeIn).toBe(0);
+    expect(c.fadeOut).toBe(0);
+    expect(c.transitionToNext).toBe(0);
+    // Old project JSON without the new optional fields loads with defaults.
+    const raw = JSON.parse(serializeProject(p));
+    for (const clip of raw.clips) {
+      delete clip.speed;
+      delete clip.fadeIn;
+      delete clip.fadeOut;
+      delete clip.transitionToNext;
+    }
+    const loaded = deserializeProject(JSON.stringify(raw));
+    const lc = loaded.clips[0];
+    expect(lc.speed).toBe(1);
+    expect(lc.fadeIn).toBe(0);
+    expect(lc.fadeOut).toBe(0);
+    expect(lc.transitionToNext).toBe(0);
+    expect(clipSpeed(lc)).toBe(1);
+    // Out-of-range stored values are clamped on load.
+    raw.clips[0].speed = 99;
+    raw.clips[0].fadeIn = 50;
+    raw.clips[0].fadeOut = -3;
+    raw.clips[0].transitionToNext = 99;
+    const clamped = deserializeProject(JSON.stringify(raw));
+    expect(clamped.clips[0].speed).toBe(4);
+    expect(clamped.clips[0].fadeIn).toBe(2);
+    expect(clamped.clips[0].fadeOut).toBe(0);
+    expect(clamped.clips[0].transitionToNext).toBe(2);
+  });
+
+  it('speed change keeps source span and recomputes timeline duration', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', start: 1, duration: 4, sourceIn: 2, sourceOut: 6 }));
+    let r = setClipSpeed(p, 'c1', 2);
+    expect(r.ok).toBe(true);
+    let c = getClip(r.project, 'c1')!;
+    expect(c.start).toBe(1);
+    expect(c.speed).toBe(2);
+    expect(c.duration).toBeCloseTo(2);
+    expect(c.sourceIn).toBe(2);
+    expect(c.sourceOut).toBeCloseTo(6);
+    // Slower: source span 4 at 0.5x => 8s timeline (no next clip).
+    r = setClipSpeed(r.project, 'c1', 0.5);
+    expect(r.ok).toBe(true);
+    c = getClip(r.project, 'c1')!;
+    expect(c.speed).toBe(0.5);
+    expect(c.duration).toBeCloseTo(8);
+    expect(c.sourceOut).toBeCloseTo(6);
+    // Speed is clamped to 0.25..4.
+    r = setClipSpeed(r.project, 'c1', 10);
+    expect(r.ok).toBe(true);
+    c = getClip(r.project, 'c1')!;
+    expect(c.speed).toBe(4);
+    expect(c.duration).toBeCloseTo(1);
+    r = setClipSpeed(r.project, 'c1', 0.01);
+    expect(r.ok).toBe(true);
+    c = getClip(r.project, 'c1')!;
+    expect(c.speed).toBe(0.25);
+    expect(c.duration).toBeCloseTo(16);
+  });
+
+  it('speed change clamps to free space before the next clip and rejects too-short results', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', start: 0, duration: 4, sourceIn: 0, sourceOut: 4 }));
+    p = withClip(p, makeClip({ id: 'c2', start: 6, duration: 2, sourceIn: 0, sourceOut: 2 }));
+    const r = setClipSpeed(p, 'c1', 0.5);
+    expect(r.ok).toBe(true);
+    const c = getClip(r.project, 'c1')!;
+    expect(c.speed).toBe(0.5);
+    expect(c.duration).toBeCloseTo(6);
+    expect(c.sourceOut).toBeCloseTo(3);
+    expect(hasOverlap(r.project, 'V1', 0, 6, 'c1')).toBe(false);
+    // A 0.2s clip at 4x would be 0.05s < MIN_CLIP_DURATION => rejected.
+    let p2 = baseProject();
+    p2 = withClip(p2, makeClip({ id: 'c1', start: 0, duration: 0.2, sourceIn: 0, sourceOut: 0.2 }));
+    const bad = setClipSpeed(p2, 'c1', 4);
+    expect(bad.ok).toBe(false);
+    expect(bad.project).toBe(p2);
+  });
+
+  it('trimming keeps speed and adjusts sourceIn/sourceOut accordingly', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', start: 0, duration: 2, sourceIn: 0, sourceOut: 4, speed: 2 }));
+    let r = trimClipEnd(p, 'c1', 3);
+    expect(r.ok).toBe(true);
+    let c = getClip(r.project, 'c1')!;
+    expect(c.duration).toBeCloseTo(3);
+    expect(c.speed).toBe(2);
+    expect(c.sourceIn).toBe(0);
+    expect(c.sourceOut).toBeCloseTo(6);
+    r = trimClipStart(r.project, 'c1', 0.5);
+    expect(r.ok).toBe(true);
+    c = getClip(r.project, 'c1')!;
+    expect(c.start).toBeCloseTo(0.5);
+    expect(c.duration).toBeCloseTo(2.5);
+    expect(c.speed).toBe(2);
+    expect(c.sourceIn).toBeCloseTo(1);
+    expect(c.sourceOut).toBeCloseTo(6);
+    // Source limit is in source time: sourceIn=8, speed 2 => max 1s timeline.
+    let p2 = baseProject();
+    p2 = withClip(p2, makeClip({ id: 'c1', start: 0, duration: 1, sourceIn: 8, sourceOut: 10, speed: 2 }));
+    const r2 = trimClipEnd(p2, 'c1', 5);
+    expect(r2.ok).toBe(true);
+    const c2 = getClip(r2.project, 'c1')!;
+    expect(c2.duration).toBeCloseTo(1);
+    expect(c2.sourceOut).toBeCloseTo(10);
+  });
+
+  it('split keeps speed, fadeIn on left, fadeOut on right and transition with the boundary owner', () => {
+    let p = baseProject();
+    p = withClip(
+      p,
+      makeClip({
+        id: 'c1',
+        start: 0,
+        duration: 4,
+        sourceIn: 0,
+        sourceOut: 8,
+        speed: 2,
+        fadeIn: 0.5,
+        fadeOut: 1,
+        transitionToNext: 1,
+      }),
+    );
+    const r = splitClip(p, 'c1', 1.5);
+    expect(r.ok).toBe(true);
+    const clips = clipsOnTrack(r.project, 'V1');
+    expect(clips).toHaveLength(2);
+    const [left, right] = clips;
+    expect(left.duration).toBeCloseTo(1.5);
+    expect(left.sourceIn).toBe(0);
+    expect(left.sourceOut).toBeCloseTo(3);
+    expect(left.speed).toBe(2);
+    expect(left.fadeIn).toBeCloseTo(0.5);
+    expect(left.fadeOut).toBe(0);
+    expect(left.transitionToNext).toBe(0);
+    expect(right.start).toBeCloseTo(1.5);
+    expect(right.duration).toBeCloseTo(2.5);
+    expect(right.sourceIn).toBeCloseTo(3);
+    expect(right.sourceOut).toBeCloseTo(8);
+    expect(right.speed).toBe(2);
+    expect(right.fadeIn).toBe(0);
+    expect(right.fadeOut).toBeCloseTo(1);
+    expect(right.transitionToNext).toBeCloseTo(1);
+    // Round-trip preserves the new fields.
+    expect(deserializeProject(serializeProject(r.project))).toEqual(r.project);
+  });
+
+  it('clamps fades to half the duration each (sum <= duration) and transition to duration/2', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', start: 0, duration: 2, sourceIn: 0, sourceOut: 2 }));
+    let c = updateClip(p, 'c1', { fadeIn: 5, fadeOut: 5 }).project.clips[0];
+    expect(c.fadeIn).toBeCloseTo(1);
+    expect(c.fadeOut).toBeCloseTo(1);
+    expect(c.fadeIn! + c.fadeOut!).toBeLessThanOrEqual(2);
+    c = updateClip(p, 'c1', { fadeIn: -2, fadeOut: 0.3 }).project.clips[0];
+    expect(c.fadeIn).toBe(0);
+    expect(c.fadeOut).toBeCloseTo(0.3);
+    c = updateClip(p, 'c1', { transitionToNext: 99 }).project.clips[0];
+    expect(c.transitionToNext).toBeCloseTo(1);
+    // Trim shorter clamps existing fades/transition too.
+    const trimmed = trimClipEnd(p, 'c1', 1).project.clips[0];
+    expect(trimmed.duration).toBeCloseTo(1);
+    expect(trimmed.fadeIn).toBeLessThanOrEqual(0.5 + 1e-9);
+    expect(clipFadeIn(trimmed)).toBeLessThanOrEqual(0.5 + 1e-9);
+    expect(clipFadeOut(trimmed)).toBeLessThanOrEqual(0.5 + 1e-9);
+  });
+
+  it('detects adjacent video clips and clamps transition to min(A,B)/2; ignores non-adjacent', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'a', start: 0, duration: 4, sourceIn: 0, sourceOut: 4 }));
+    p = withClip(p, makeClip({ id: 'b', start: 4, duration: 1, sourceIn: 0, sourceOut: 1 }));
+    let r = updateClip(p, 'a', { transitionToNext: 3 });
+    expect(r.ok).toBe(true);
+    p = r.project;
+    const a = getClip(p, 'a')!;
+    const b = getClip(p, 'b')!;
+    expect(adjacentNextClip(p, a)?.id).toBe('b');
+    expect(adjacentNextClip(p, b)).toBeNull();
+    // Stored value is clamped to A.duration/2; effective clamps to min(A,B)/2 = 0.5.
+    expect(a.transitionToNext).toBeCloseTo(2);
+    expect(transitionDuration(p, a)).toBeCloseTo(0.5);
+    expect(incomingTransitionDuration(p, b)).toBeCloseTo(0.5);
+    // Non-adjacent: gap makes the transition inactive.
+    const movedRes = moveClip(p, 'b', 'V1', 5);
+    expect(movedRes.ok).toBe(true);
+    const moved = movedRes.project;
+    const aGap = getClip(moved, 'a')!;
+    const bMoved = getClip(moved, 'b')!;
+    expect(adjacentNextClip(moved, aGap)).toBeNull();
+    expect(transitionDuration(moved, aGap)).toBe(0);
+    expect(incomingTransitionDuration(moved, bMoved)).toBe(0);
+    // Text clip: transition ignored.
+    let tp = baseProject();
+    const t = addClip(tp, defaultTextClip('T1', 0, tp.canvas, { text: 'Hi', duration: 2 }));
+    expect(t.ok).toBe(true);
+    tp = t.project;
+    const tu = updateClip(tp, tp.clips[0].id, { transitionToNext: 1 }).project;
+    expect(tu.clips[0].transitionToNext).toBe(0);
+    expect(transitionDuration(tu, tu.clips[0])).toBe(0);
   });
 });

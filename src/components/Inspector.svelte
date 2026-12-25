@@ -9,6 +9,8 @@
   let isText = $derived(clip ? P.isTextClip(clip) : false);
   let media = $derived(clip && clip.mediaId ? P.getMedia(editor.project, clip.mediaId) ?? null : null);
   let track = $derived(clip ? P.getTrack(editor.project, clip.trackId) ?? null : null);
+  let transitionEffective = $derived(clip ? P.transitionDuration(editor.project, clip) : 0);
+  let nextClip = $derived(clip ? P.adjacentNextClip(editor.project, clip) : null);
 
   const TEXT_ALIGNS: P.TextAlign[] = ['left', 'center', 'right'];
 
@@ -95,6 +97,37 @@
     const v = num(e);
     if (v === null) return resetInput(e, clip[key]);
     editor.updateClipProps(clip.id, { [key]: v });
+  }
+
+  function onSpeed(e: Event) {
+    if (!clip) return;
+    const v = num(e);
+    if (v === null) return resetInput(e, P.clipSpeed(clip));
+    if (!editor.updateClipProps(clip.id, { speed: v })) {
+      const cur = P.getClip(editor.project, clip.id);
+      resetInput(e, P.clipSpeed(cur ?? clip));
+    }
+  }
+
+  function setSpeed(speed: number) {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { speed });
+  }
+
+  function onFade(e: Event, key: 'fadeIn' | 'fadeOut') {
+    if (!clip) return;
+    const v = num(e);
+    if (v === null) {
+      return resetInput(e, key === 'fadeIn' ? P.clipFadeIn(clip) : P.clipFadeOut(clip));
+    }
+    editor.updateClipProps(clip.id, { [key]: v });
+  }
+
+  function onTransition(e: Event) {
+    if (!clip) return;
+    const v = num(e);
+    if (v === null) return resetInput(e, clip.transitionToNext ?? 0);
+    editor.updateClipProps(clip.id, { transitionToNext: v });
   }
 </script>
 
@@ -249,6 +282,92 @@
             <input type="number" step="0.05" min="0" max="1" value={Number(clip.volume.toFixed(3))} onchange={(e) => onProp(e, 'volume')} />
           </label>
         </div>
+      </div>
+
+      <div class="group">
+        <h3>Tốc độ &amp; hiệu ứng</h3>
+        <div class="field-grid">
+          <label>
+            <span>Tốc độ (0.25–4×)</span>
+            <input
+              type="number"
+              step="0.05"
+              min={P.MIN_SPEED}
+              max={P.MAX_SPEED}
+              value={Number(P.clipSpeed(clip).toFixed(2))}
+              onchange={onSpeed}
+            />
+          </label>
+          <div class="preset-col">
+            <span class="mini-label">Tốc độ nhanh</span>
+            <div class="preset-row">
+              {#each P.SPEED_PRESETS as s}
+                <button
+                  class={Math.abs(P.clipSpeed(clip) - s) < 1e-3 ? 'on' : ''}
+                  onclick={() => setSpeed(s)}
+                  title={`Đặt tốc độ ${s}×`}
+                >{s}×</button>
+              {/each}
+            </div>
+          </div>
+          <label>
+            <span>Hiện dần (s)</span>
+            <input
+              type="number"
+              step="0.1"
+              min="0"
+              max={clip.duration / 2}
+              value={Number(P.clipFadeIn(clip).toFixed(2))}
+              onchange={(e) => onFade(e, 'fadeIn')}
+            />
+          </label>
+          <label>
+            <span>Mờ dần (s)</span>
+            <input
+              type="number"
+              step="0.1"
+              min="0"
+              max={clip.duration / 2}
+              value={Number(P.clipFadeOut(clip).toFixed(2))}
+              onchange={(e) => onFade(e, 'fadeOut')}
+            />
+          </label>
+        </div>
+        {#if track?.kind === 'video'}
+          <div class="field-grid single" style="margin-top:8px">
+            <label>
+              <span>Chuyển cảnh sang clip kế tiếp (s)</span>
+              <input
+                type="number"
+                step="0.1"
+                min="0"
+                max={clip.duration / 2}
+                value={Number((clip.transitionToNext ?? 0).toFixed(2))}
+                onchange={onTransition}
+              />
+            </label>
+          </div>
+          {#if transitionEffective > 0 && nextClip}
+            <p class="note ok">
+              Đang hoạt động: hòa trộn {transitionEffective.toFixed(2)}s với clip kế tiếp
+              ({nextClip.mediaId ? P.getMedia(editor.project, nextClip.mediaId)?.name ?? 'clip' : 'clip'}).
+              Tổng thời lượng timeline không đổi; clip sau lấy khung cuối cùng cho phần đuôi mở rộng.
+            </p>
+          {:else if (clip.transitionToNext ?? 0) > 0.001}
+            <p class="note warn">
+              Không hoạt động: không có clip video liền kề ngay sau clip này trên cùng track.
+              Chuyển cảnh bị bỏ qua khi xem trước và xuất video.
+            </p>
+          {:else}
+            <p class="note">
+              Hòa trộn vào clip kế tiếp khi hai clip liền kề trên cùng track video (tối đa ½ thời lượng mỗi clip).
+            </p>
+          {/if}
+        {/if}
+        <p class="note">
+          Thời lượng clip là thời lượng trên timeline; vùng nguồn = thời lượng × tốc độ.
+          Đổi tốc độ giữ nguyên vùng nguồn. Xem trước đổi cao độ khi đổi tốc độ; xuất video giữ nguyên cao độ.
+        </p>
       </div>
     {/if}
 
@@ -416,6 +535,32 @@
     font-size: 10px;
     color: #64748b;
     line-height: 1.4;
+  }
+  .note.ok { color: #6ee7b7; }
+  .note.warn { color: #fbbf24; }
+  .preset-col {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .mini-label {
+    font-size: 10px;
+    color: #8b99ad;
+  }
+  .preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+  }
+  .preset-row button {
+    font-size: 10px;
+    padding: 3px 4px;
+    flex: 1 0 auto;
+  }
+  .preset-row button.on {
+    border-color: #3b82f6;
+    background: #1d3a63;
+    color: #bfdbfe;
   }
   .actions {
     display: flex;

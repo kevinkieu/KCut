@@ -542,6 +542,10 @@ export class Editor {
     return this.applyResult(P.updateClip(this.project, clipId, patch));
   }
 
+  setClipSpeed(clipId: string, speed: number): boolean {
+    return this.applyResult(P.setClipSpeed(this.project, clipId, speed));
+  }
+
   // ----- text clips & SRT subtitles -----
 
   textTrack(): Track | undefined {

@@ -13,6 +13,7 @@ import {
   ASS_FILENAME_PLACEHOLDER,
   applyAssPath,
   assAlpha,
+  atempoChain,
   assColorBgr,
   assTime,
   buildAssSubtitles,
@@ -420,5 +421,116 @@ describe('validateTimelineExport', () => {
     let p = baseProject();
     p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2 }));
     expect(validateTimelineExport(p, existsAll)).toEqual([]);
+  });
+});
+
+
+describe('slice 2B: speed, fades and transitions in export graph', () => {
+  it('atempoChain preserves pitch across the speed range', () => {
+    expect(atempoChain(1)).toEqual([]);
+    expect(atempoChain(2)).toEqual(['atempo=2']);
+    expect(atempoChain(0.5)).toEqual(['atempo=0.5']);
+    expect(atempoChain(1.25)).toEqual(['atempo=1.25']);
+    expect(atempoChain(0.25)).toEqual(['atempo=0.5', 'atempo=0.5']);
+    expect(atempoChain(4)).toEqual(['atempo=2', 'atempo=2']);
+  });
+
+  it('speed scales video setpts, audio atempo and input source span', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2, sourceIn: 1, sourceOut: 5, speed: 2 }));
+    const g = graph(p);
+    expect(g.duration).toBe(2);
+    expect(g.inputArgs).toEqual(['-ss', '1', '-t', '4', '-i', '/samples/main-a.mp4']);
+    expect(g.filterComplex).toContain('[0:v]setpts=(PTS-STARTPTS)/2,trim=duration=2');
+    expect(g.filterComplex).toContain('[0:a]asetpts=PTS-STARTPTS,atempo=2,atrim=duration=2');
+    // 0.5x doubles timeline duration for the same 2s source span.
+    let p2 = baseProject();
+    p2 = withClip(p2, clip({ mediaId: 'm-audio', trackId: 'A1', start: 0, duration: 4, sourceIn: 1, sourceOut: 3, speed: 0.5 }));
+    const g2 = graph(p2);
+    expect(g2.duration).toBe(4);
+    expect(g2.inputArgs).toEqual(['-ss', '1', '-t', '2', '-i', '/samples/beat.wav']);
+    expect(g2.filterComplex).toContain('atempo=0.5');
+  });
+
+  it('emits black fades for V1, alpha fades for V2, afade for audio and ASS fad for text', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2, fadeIn: 0.4, fadeOut: 0.3 }));
+    let fc = graph(p).filterComplex;
+    expect(fc).toContain('fade=t=in:st=0:d=0.4:color=black');
+    expect(fc).toContain('fade=t=out:st=1.7:d=0.3:color=black');
+    expect(fc).toContain('afade=t=in:st=0:d=0.4');
+    expect(fc).toContain('afade=t=out:st=1.7:d=0.3');
+
+    let p2 = baseProject();
+    p2 = withClip(p2, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2 }));
+    p2 = withClip(p2, clip({ mediaId: 'm-ov', trackId: 'V2', start: 0, duration: 2, opacity: 0.5, fadeIn: 0.5, fadeOut: 0.25 }));
+    fc = graph(p2).filterComplex;
+    expect(fc).toContain('fade=t=in:st=0:d=0.5:alpha=1');
+    expect(fc).toContain('fade=t=out:st=1.75:d=0.25:alpha=1');
+    expect(fc).not.toContain('d=0.5:color=black');
+
+    let p3 = baseProject();
+    p3 = withClip(p3, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2 }));
+    const t = defaultTextClip('T1', 0, p3.canvas, { id: 't1', text: 'Chữ', duration: 2, fadeIn: 0.5, fadeOut: 0.25 });
+    const add = addClip(p3, t);
+    expect(add.ok, add.error).toBe(true);
+    const ass = graph(add.project).assContent!;
+    expect(ass).toContain('\\fad(500,250)');
+  });
+
+  it('emits xfade with offset/duration and freezes the incoming tail for adjacent V1 clips', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2, transitionToNext: 1 }));
+    p = withClip(p, clip({ mediaId: 'm-b', trackId: 'V1', start: 2, duration: 2 }));
+    const g = graph(p);
+    expect(g.duration).toBe(4);
+    const fc = g.filterComplex;
+    expect(fc).toContain('xfade=transition=fade:duration=1:offset=1');
+    expect(fc).toContain('tpad=stop_mode=clone:stop_duration=1');
+    expect(fc).toContain("enable='between(t,0,4)'");
+    expect(fc).toContain('acrossfade=d=1');
+  });
+
+  it('chains multiple transitions while keeping the total duration exact', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2, transitionToNext: 1 }));
+    p = withClip(p, clip({ mediaId: 'm-b', trackId: 'V1', start: 2, duration: 2, transitionToNext: 0.5 }));
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 4, duration: 2, sourceIn: 2, sourceOut: 4 }));
+    const g = graph(p);
+    expect(g.duration).toBe(6);
+    const fc = g.filterComplex;
+    expect(fc).toContain('xfade=transition=fade:duration=1:offset=1');
+    expect(fc).toContain('xfade=transition=fade:duration=0.5:offset=3.5');
+    expect(fc).toContain('acrossfade=d=1');
+    expect(fc).toContain('acrossfade=d=0.5');
+    expect(fc).toContain("enable='between(t,0,6)'");
+  });
+
+  it('ignores a transition when the next clip is not adjacent', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2, transitionToNext: 1 }));
+    p = withClip(p, clip({ mediaId: 'm-b', trackId: 'V1', start: 3, duration: 2 }));
+    const g = graph(p);
+    expect(g.duration).toBe(5);
+    const fc = g.filterComplex;
+    expect(fc).not.toContain('xfade=');
+    expect(fc).not.toContain('tpad=');
+    expect(fc).toContain("enable='between(t,0,2)'");
+    expect(fc).toContain("enable='between(t,3,5)'");
+  });
+
+  it('composites V2 transitions with an alpha ramp and shifted overlay window', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 4 }));
+    p = withClip(p, clip({ mediaId: 'm-ov', trackId: 'V2', start: 0, duration: 2, transitionToNext: 1 }));
+    p = withClip(p, clip({ mediaId: 'm-ov', trackId: 'V2', start: 2, duration: 2, sourceIn: 2, sourceOut: 4 }));
+    const fc = graph(p).filterComplex;
+    expect(fc).not.toContain('xfade=');
+    expect(fc).toContain('tpad=stop_mode=clone:stop_duration=1');
+    expect(fc).toContain('fade=t=in:st=0:d=1:alpha=1');
+    expect(fc).toContain('setpts=PTS+1/TB');
+    expect(fc).toContain("enable='between(t,1,4)'");
+    expect(fc).toContain('afade=t=in:st=0:d=1');
+    expect(fc).toContain('adelay=1000:all=1');
   });
 });

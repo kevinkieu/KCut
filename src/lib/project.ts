@@ -13,6 +13,13 @@ export const DEFAULT_FONT_SIZE = 48;
 export const DEFAULT_TEXT_COLOR = '#ffffff';
 export const DEFAULT_OUTLINE_COLOR = '#000000';
 export const DEFAULT_BACKGROUND_COLOR = '#000000';
+// Slice 2B: speed / fade / transition defaults and limits.
+export const DEFAULT_SPEED = 1;
+export const MIN_SPEED = 0.25;
+export const MAX_SPEED = 4;
+export const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+export const DEFAULT_FADE = 0;
+export const DEFAULT_TRANSITION = 0;
 
 const EPS = 1e-6;
 
@@ -74,6 +81,16 @@ export interface Clip {
   backgroundOpacity?: number;
   bold?: boolean;
   align?: TextAlign;
+  // Slice 2B effects (optional; defaults keep old projects loadable):
+  // clip.duration is the TIMELINE duration; source span = duration * speed.
+  /** Fade-in length in timeline seconds (0..duration/2). */
+  fadeIn?: number;
+  /** Fade-out length in timeline seconds (0..duration/2). */
+  fadeOut?: number;
+  /** Playback speed (0.25..4, default 1). Source span stays fixed on speed change. */
+  speed?: number;
+  /** Crossfade length into the next adjacent clip on the same video track (seconds). */
+  transitionToNext?: number;
 }
 
 export type ClipPatch = Partial<
@@ -94,6 +111,10 @@ export type ClipPatch = Partial<
     | 'backgroundOpacity'
     | 'bold'
     | 'align'
+    | 'fadeIn'
+    | 'fadeOut'
+    | 'speed'
+    | 'transitionToNext'
   >
 >;
 
@@ -148,6 +169,113 @@ function clamp(value: number, min: number, max: number): number {
 
 function isFiniteNumber(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
+}
+
+/** Clamps a speed value to the supported range (default 1 for invalid input). */
+export function clampSpeed(value: unknown): number {
+  if (!isFiniteNumber(value)) return DEFAULT_SPEED;
+  return clamp(value, MIN_SPEED, MAX_SPEED);
+}
+
+/** Clamps a fade length to 0..clipDuration/2 (sum of both fades <= duration). */
+export function clampFade(value: unknown, duration: number): number {
+  if (!isFiniteNumber(value) || !(duration > 0)) return 0;
+  return clamp(value, 0, duration / 2);
+}
+
+export function clipSpeed(clip: Pick<Clip, 'speed'>): number {
+  return clampSpeed(clip.speed);
+}
+
+/** Effective fade-in in seconds (default 0, clamped). */
+export function clipFadeIn(clip: Pick<Clip, 'fadeIn' | 'duration'>): number {
+  return clampFade(clip.fadeIn, clip.duration);
+}
+
+/** Effective fade-out in seconds (default 0, clamped). */
+export function clipFadeOut(clip: Pick<Clip, 'fadeOut' | 'duration'>): number {
+  return clampFade(clip.fadeOut, clip.duration);
+}
+
+/** Fills defaults and clamps fades/transition/speed on a clip. */
+export function normalizeClipEffects(clip: Clip): Clip {
+  const isText = isTextClip(clip);
+  return {
+    ...clip,
+    speed: isText ? DEFAULT_SPEED : clipSpeed(clip),
+    fadeIn: clampFade(clip.fadeIn, clip.duration),
+    fadeOut: clampFade(clip.fadeOut, clip.duration),
+    transitionToNext: isText ? 0 : clampFade(clip.transitionToNext, clip.duration),
+  };
+}
+
+/** Source span in media seconds for a clip (duration is timeline seconds). */
+export function clipSourceSpan(clip: Pick<Clip, 'duration' | 'speed'>): number {
+  return clip.duration * clipSpeed(clip);
+}
+
+/**
+ * Multiplicative fade envelope (0..1) at timeline time t.
+ * Fade-in runs from clip.start; fade-out ends at clip.end. Times before the
+ * clip start return 1 so incoming crossfade windows are not darkened twice.
+ */
+export function clipFadeFactor(
+  clip: Pick<Clip, 'start' | 'duration' | 'fadeIn' | 'fadeOut'>,
+  t: number,
+): number {
+  const fi = clipFadeIn(clip);
+  const fo = clipFadeOut(clip);
+  let factor = 1;
+  if (t >= clip.start) {
+    if (fi > 0 && t < clip.start + fi) factor *= clamp((t - clip.start) / fi, 0, 1);
+    if (fo > 0 && t > clip.start + clip.duration - fo) {
+      factor *= clamp((clip.start + clip.duration - t) / fo, 0, 1);
+    }
+  }
+  return factor;
+}
+
+/**
+ * Next clip on the same track when it starts exactly at clip.start + clip.duration.
+ * Crossfade transitions apply only between two media clips on the same video track.
+ */
+export function adjacentNextClip(project: Project, clip: Clip): Clip | null {
+  if (isTextClip(clip)) return null;
+  const track = getTrack(project, clip.trackId);
+  if (!track || track.kind !== 'video') return null;
+  const sorted = clipsOnTrack(project, clip.trackId);
+  const idx = sorted.findIndex((c) => c.id === clip.id);
+  if (idx < 0 || idx >= sorted.length - 1) return null;
+  const next = sorted[idx + 1];
+  if (isTextClip(next)) return null;
+  if (Math.abs(next.start - clipEnd(clip)) > 1e-4) return null;
+  return next;
+}
+
+/**
+ * Effective crossfade length for a clip: 0 unless transitionToNext > 0 and the
+ * next clip is adjacent on the same video track. Clamped to min(A,B)/2.
+ */
+export function transitionDuration(project: Project, clip: Clip): number {
+  const requested = clip.transitionToNext ?? 0;
+  if (!(requested > 0) || isTextClip(clip)) return 0;
+  const next = adjacentNextClip(project, clip);
+  if (!next) return 0;
+  return Math.min(requested, clip.duration / 2, next.duration / 2);
+}
+
+export function hasActiveTransition(project: Project, clip: Clip): boolean {
+  return transitionDuration(project, clip) > 0;
+}
+
+/** Incoming crossfade length from the previous adjacent clip on the same track. */
+export function incomingTransitionDuration(project: Project, clip: Clip): number {
+  if (isTextClip(clip)) return 0;
+  const prev = clipsOnTrack(project, clip.trackId).find(
+    (c) => c.id !== clip.id && Math.abs(clipEnd(c) - clip.start) <= 1e-4,
+  );
+  if (!prev) return 0;
+  return transitionDuration(project, prev);
 }
 
 // ---------------------------------------------------------------------------
@@ -325,12 +453,17 @@ export function defaultClip(
     scale: 1,
     x: 0,
     y: 0,
+    fadeIn: 0,
+    fadeOut: 0,
+    speed: 1,
+    transitionToNext: 0,
   };
   const merged = { ...base, ...overrides };
-  if (overrides.duration !== undefined || overrides.sourceIn !== undefined) {
-    merged.sourceOut = merged.sourceIn + merged.duration;
+  merged.speed = clipSpeed(merged);
+  if (overrides.duration !== undefined || overrides.sourceIn !== undefined || overrides.speed !== undefined) {
+    merged.sourceOut = merged.sourceIn + merged.duration * merged.speed;
   }
-  return merged;
+  return normalizeClipEffects(merged);
 }
 
 /** Default Y position for subtitles: centred near the bottom of the canvas. */
@@ -341,7 +474,7 @@ export function defaultTextY(canvas: CanvasSettings): number {
 function clampTextClip(clip: Clip, canvas: CanvasSettings): Clip {
   const align: TextAlign =
     clip.align === 'left' || clip.align === 'center' || clip.align === 'right' ? clip.align : 'center';
-  return {
+  return normalizeClipEffects({
     ...clip,
     kind: 'text',
     mediaId: undefined,
@@ -378,7 +511,7 @@ function clampTextClip(clip: Clip, canvas: CanvasSettings): Clip {
     scale: 1,
     x: isFiniteNumber(clip.x) ? clip.x : 0,
     y: isFiniteNumber(clip.y) ? clip.y : defaultTextY(canvas),
-  };
+  });
 }
 
 export function defaultTextClip(
@@ -411,6 +544,10 @@ export function defaultTextClip(
     backgroundOpacity: 0,
     bold: false,
     align: 'center',
+    fadeIn: 0,
+    fadeOut: 0,
+    speed: 1,
+    transitionToNext: 0,
   };
   const merged: Clip = { ...base, ...overrides, id: overrides.id ?? base.id, kind: 'text', trackId };
   return clampTextClip({ ...merged, duration }, canvas);
@@ -489,13 +626,14 @@ export function addClip(project: Project, clip: Clip): OpResult {
     );
   } else {
     const media = getMedia(project, clip.mediaId as string)!;
-    if (clip.duration > media.duration + 1e-3) return fail(project, 'Clip vượt quá độ dài media');
+    const speed = clipSpeed(clip);
     if (clip.sourceIn < -EPS) return fail(project, 'sourceIn không hợp lệ');
-    const sourceOut = clip.sourceIn + clip.duration;
+    const sourceOut = clip.sourceIn + clip.duration * speed;
     if (sourceOut > media.duration + 1e-3) return fail(project, 'Vượt quá nguồn media');
-    normalized = {
+    normalized = normalizeClipEffects({
       ...clip,
       kind: 'media',
+      speed,
       start,
       sourceIn: Math.max(0, clip.sourceIn),
       sourceOut,
@@ -504,7 +642,7 @@ export function addClip(project: Project, clip: Clip): OpResult {
       scale: Number.isFinite(clip.scale) && clip.scale > 0 ? clip.scale : 1,
       x: Number.isFinite(clip.x) ? clip.x : 0,
       y: Number.isFinite(clip.y) ? clip.y : 0,
-    };
+    });
   }
   return ok(touch({ ...project, clips: [...project.clips, normalized] }), normalized.id);
 }
@@ -552,9 +690,11 @@ export function trimClipStart(project: Project, clipId: string, newStart: number
   if (!text && !media) return fail(project, 'Không tìm thấy media');
 
   const end = clipEnd(clip);
+  const speed = clipSpeed(clip);
   const { prevEnd } = neighborBounds(project, clip);
   // Extending left is limited by sourceIn reaching 0, timeline 0 and previous clip.
-  const lower = text ? Math.max(0, prevEnd) : Math.max(0, clip.start - clip.sourceIn, prevEnd);
+  // Trimming keeps speed and adjusts sourceIn/sourceOut accordingly (delta * speed).
+  const lower = text ? Math.max(0, prevEnd) : Math.max(0, clip.start - clip.sourceIn / speed, prevEnd);
   const upper = end - MIN_CLIP_DURATION;
   if (upper < lower - EPS) return fail(project, 'Không đủ chỗ để cắt đầu clip');
   const wanted = Number.isFinite(newStart) ? newStart : clip.start;
@@ -563,15 +703,15 @@ export function trimClipStart(project: Project, clipId: string, newStart: number
 
   const delta = clamped - clip.start;
   const duration = end - clamped;
-  const sourceIn = clip.sourceIn + delta;
+  const sourceIn = clip.sourceIn + delta * speed;
   if (!text && sourceIn < -1e-3) return fail(project, 'Vượt quá biên nguồn media');
-  const updated: Clip = {
+  const updated: Clip = normalizeClipEffects({
     ...clip,
     start: clamped,
     duration,
     sourceIn: text ? 0 : Math.max(0, sourceIn),
     sourceOut: text ? duration : clip.sourceOut,
-  };
+  });
   const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
   return ok(touch({ ...project, clips }), clipId);
 }
@@ -586,10 +726,11 @@ export function trimClipEnd(project: Project, clipId: string, newEnd: number): O
   if (!text && !media) return fail(project, 'Không tìm thấy media');
 
   const { nextStart } = neighborBounds(project, clip);
+  const speed = clipSpeed(clip);
   const lower = clip.start + MIN_CLIP_DURATION;
   const sourceLimit = text
     ? Infinity
-    : clip.start + Math.max(0, (media as MediaAsset).duration - clip.sourceIn);
+    : clip.start + Math.max(0, (media as MediaAsset).duration - clip.sourceIn) / speed;
   const upper = Math.min(nextStart, sourceLimit);
   if (upper < lower - EPS) return fail(project, 'Không đủ chỗ để kéo dài clip');
   const wanted = Number.isFinite(newEnd) ? newEnd : clipEnd(clip);
@@ -597,12 +738,12 @@ export function trimClipEnd(project: Project, clipId: string, newEnd: number): O
   if (Math.abs(clamped - clipEnd(clip)) < EPS) return ok(project, clipId);
 
   const duration = clamped - clip.start;
-  const updated: Clip = {
+  const updated: Clip = normalizeClipEffects({
     ...clip,
     duration,
     sourceIn: text ? 0 : clip.sourceIn,
-    sourceOut: text ? duration : clip.sourceIn + duration,
-  };
+    sourceOut: text ? duration : clip.sourceIn + duration * speed,
+  });
   const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
   return ok(touch({ ...project, clips }), clipId);
 }
@@ -627,34 +768,37 @@ export function setClipSourceRange(
   if (!media) return fail(project, 'Không tìm thấy media');
   const { nextStart } = neighborBounds(project, clip);
 
+  const speed = clipSpeed(clip);
+  const minSpan = MIN_CLIP_DURATION * speed;
   let sIn = Number.isFinite(sourceIn) ? sourceIn : clip.sourceIn;
   let sOut = Number.isFinite(sourceOut) ? sourceOut : clip.sourceOut;
-  sIn = clamp(sIn, 0, media.duration - MIN_CLIP_DURATION);
-  sOut = clamp(sOut, sIn + MIN_CLIP_DURATION, media.duration);
+  sIn = clamp(sIn, 0, media.duration - minSpan);
+  sOut = clamp(sOut, sIn + minSpan, media.duration);
   const maxDurationByNext = nextStart - clip.start;
   if (maxDurationByNext < MIN_CLIP_DURATION - EPS) {
     return fail(project, 'Không đủ chỗ cho clip');
   }
-  if (sOut - sIn > maxDurationByNext) {
-    sOut = sIn + maxDurationByNext;
+  const maxSpanByNext = maxDurationByNext * speed;
+  if (sOut - sIn > maxSpanByNext) {
+    sOut = sIn + maxSpanByNext;
     if (sOut > media.duration) {
       sOut = media.duration;
-      sIn = Math.max(0, sOut - maxDurationByNext);
+      sIn = Math.max(0, sOut - maxSpanByNext);
     }
   }
-  const duration = sOut - sIn;
+  const duration = (sOut - sIn) / speed;
   if (duration < MIN_CLIP_DURATION - EPS) {
     return fail(project, 'Clip quá ngắn');
   }
   if (Math.abs(sIn - clip.sourceIn) < EPS && Math.abs(sOut - clip.sourceOut) < EPS) {
     return ok(project, clipId);
   }
-  const updated: Clip = {
+  const updated: Clip = normalizeClipEffects({
     ...clip,
     duration,
     sourceIn: sIn,
     sourceOut: sOut,
-  };
+  });
   const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
   return ok(touch({ ...project, clips }), clipId);
 }
@@ -676,11 +820,14 @@ export function splitClip(project: Project, clipId: string, atTime: number): OpR
     return fail(project, 'Vị trí tách quá gần mép clip');
   }
   const text = isTextClip(clip);
-  const sourceSplit = clip.sourceIn + leftDur;
-  const left: Clip = text
+  const speed = clipSpeed(clip);
+  // Split keeps speed: left keeps fadeIn, right keeps fadeOut, and the
+  // outgoing transition stays with the piece that owns the end boundary (right).
+  const sourceSplit = clip.sourceIn + leftDur * speed;
+  const leftBase: Clip = text
     ? { ...clip, duration: leftDur, sourceIn: 0, sourceOut: leftDur }
-    : { ...clip, duration: leftDur, sourceOut: sourceSplit };
-  const right: Clip = text
+    : { ...clip, duration: leftDur, sourceIn: clip.sourceIn, sourceOut: sourceSplit };
+  const rightBase: Clip = text
     ? {
         ...clip,
         id: newId('clip'),
@@ -697,6 +844,20 @@ export function splitClip(project: Project, clipId: string, atTime: number): OpR
         sourceIn: sourceSplit,
         sourceOut: clip.sourceOut,
       };
+  const left: Clip = normalizeClipEffects({
+    ...leftBase,
+    fadeIn: clip.fadeIn ?? 0,
+    fadeOut: 0,
+    transitionToNext: 0,
+    speed,
+  });
+  const right: Clip = normalizeClipEffects({
+    ...rightBase,
+    fadeIn: 0,
+    fadeOut: clip.fadeOut ?? 0,
+    transitionToNext: clip.transitionToNext ?? 0,
+    speed,
+  });
   const clips = project.clips.flatMap((c) => (c.id === clipId ? [left, right] : [c]));
   return ok(touch({ ...project, clips }), right.id);
 }
@@ -739,12 +900,62 @@ export function duplicateClip(project: Project, clipId: string): OpResult {
   return ok(touch({ ...project, clips: [...project.clips, copy] }), copy.id);
 }
 
-/** Updates presentation properties (volume/opacity/scale/position and text style). */
-export function updateClip(project: Project, clipId: string, patch: ClipPatch): OpResult {
+/**
+ * Changes clip speed while keeping the source span fixed. Timeline duration is
+ * recomputed as span / speed with the start unchanged; the duration is clamped
+ * to the free space before the next clip on the same track (sourceOut shrinks
+ * to match when clamped). Fails when the resulting clip is too short.
+ */
+export function setClipSpeed(project: Project, clipId: string, speed: number): OpResult {
   const clip = getClip(project, clipId);
   if (!clip) return fail(project, 'Không tìm thấy clip');
+  if (isTextClip(clip)) return fail(project, 'Clip chữ không có tốc độ');
   const track = getTrack(project, clip.trackId);
   if (track?.locked) return fail(project, 'Track đang khóa');
+  if (!isFiniteNumber(speed)) return fail(project, 'Tốc độ không hợp lệ');
+  const nextSpeed = clampSpeed(speed);
+  const span = clip.sourceOut - clip.sourceIn;
+  const { nextStart } = neighborBounds(project, clip);
+  const maxDuration = Math.max(0, nextStart - clip.start);
+  let duration = span / nextSpeed;
+  let sourceOut = clip.sourceOut;
+  if (duration > maxDuration + EPS) {
+    duration = maxDuration;
+    sourceOut = clip.sourceIn + duration * nextSpeed;
+  }
+  if (duration < MIN_CLIP_DURATION - EPS) {
+    return fail(project, 'Không đủ chỗ cho clip ở tốc độ này');
+  }
+  if (
+    Math.abs(nextSpeed - clipSpeed(clip)) < EPS &&
+    Math.abs(duration - clip.duration) < EPS
+  ) {
+    return ok(project, clipId);
+  }
+  const updated: Clip = normalizeClipEffects({
+    ...clip,
+    speed: nextSpeed,
+    duration,
+    sourceOut,
+  });
+  const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
+  return ok(touch({ ...project, clips }), clipId);
+}
+
+/** Updates presentation properties (volume/opacity/scale/position, speed, fades, transition and text style). */
+export function updateClip(project: Project, clipId: string, patch: ClipPatch): OpResult {
+  const initial = getClip(project, clipId);
+  if (!initial) return fail(project, 'Không tìm thấy clip');
+  const initialTrack = getTrack(project, initial.trackId);
+  if (initialTrack?.locked) return fail(project, 'Track đang khóa');
+  if (patch.speed !== undefined) {
+    const speedRes = setClipSpeed(project, clipId, patch.speed);
+    if (!speedRes.ok) return speedRes;
+    const { speed: _speed, ...rest } = patch;
+    if (Object.keys(rest).length === 0) return speedRes;
+    return updateClip(speedRes.project, clipId, rest);
+  }
+  const clip = initial;
 
   const updated: Clip = {
     ...clip,
@@ -783,7 +994,17 @@ export function updateClip(project: Project, clipId: string, patch: ClipPatch): 
   if (patch.align === 'left' || patch.align === 'center' || patch.align === 'right') {
     updated.align = patch.align;
   }
-  const clips = project.clips.map((c) => (c.id === clipId ? updated : c));
+  if (patch.fadeIn !== undefined && Number.isFinite(patch.fadeIn)) {
+    updated.fadeIn = clampFade(patch.fadeIn, clip.duration);
+  }
+  if (patch.fadeOut !== undefined && Number.isFinite(patch.fadeOut)) {
+    updated.fadeOut = clampFade(patch.fadeOut, clip.duration);
+  }
+  if (patch.transitionToNext !== undefined && Number.isFinite(patch.transitionToNext)) {
+    updated.transitionToNext = clampFade(patch.transitionToNext, clip.duration);
+  }
+  const normalized = normalizeClipEffects(updated);
+  const clips = project.clips.map((c) => (c.id === clipId ? normalized : c));
   return ok(touch({ ...project, clips }), clipId);
 }
 
@@ -841,14 +1062,16 @@ export function relinkMedia(project: Project, mediaId: string, info: RelinkMedia
 
   const clips = project.clips.map((clip) => {
     if (clip.mediaId !== mediaId) return clip;
+    const speed = clipSpeed(clip);
     const sourceIn = Math.min(Math.max(0, clip.sourceIn), maxSourceIn);
-    const duration = Math.max(MIN_CLIP_DURATION, Math.min(clip.duration, info.duration - sourceIn));
-    return {
+    const maxTimeline = Math.max(MIN_CLIP_DURATION, (info.duration - sourceIn) / speed);
+    const duration = Math.min(clip.duration, maxTimeline);
+    return normalizeClipEffects({
       ...clip,
       sourceIn,
       duration,
-      sourceOut: sourceIn + duration,
-    };
+      sourceOut: sourceIn + duration * speed,
+    });
   });
 
   const next: Project = {
@@ -981,8 +1204,20 @@ function validateClip(
     scale: c.scale as number,
     x: c.x as number,
     y: c.y as number,
+    speed: c.speed === undefined ? DEFAULT_SPEED : clampSpeed(c.speed),
+    fadeIn: c.fadeIn === undefined ? DEFAULT_FADE : (c.fadeIn as number),
+    fadeOut: c.fadeOut === undefined ? DEFAULT_FADE : (c.fadeOut as number),
+    transitionToNext:
+      c.transitionToNext === undefined ? DEFAULT_TRANSITION : (c.transitionToNext as number),
   };
-  if (isText) {
+  if (c.fadeIn !== undefined && !isFiniteNumber(c.fadeIn)) throw new Error('Clip fadeIn không hợp lệ');
+  if (c.fadeOut !== undefined && !isFiniteNumber(c.fadeOut)) throw new Error('Clip fadeOut không hợp lệ');
+  if (c.transitionToNext !== undefined && !isFiniteNumber(c.transitionToNext)) {
+    throw new Error('Clip transitionToNext không hợp lệ');
+  }
+  if (c.speed !== undefined && !isFiniteNumber(c.speed)) throw new Error('Clip speed không hợp lệ');
+  if (!isText) return normalizeClipEffects(base);
+  {
     return clampTextClip(
       {
         ...base,
@@ -1000,7 +1235,6 @@ function validateClip(
       canvas,
     );
   }
-  return base;
 }
 
 export function deserializeProject(input: string | unknown): Project {

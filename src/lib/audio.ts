@@ -1,7 +1,18 @@
 // Web Audio preview playback for timeline clips using Mediabunny AudioBufferSink.
 import { ALL_FORMATS, AudioBufferSink, BlobSource, Input } from 'mediabunny';
 import { getMediaBlob } from './assetCache';
-import { clipEnd, getMedia, getTrack, type MediaAsset, type Project } from './project';
+import {
+  clipEnd,
+  clipFadeIn,
+  clipFadeOut,
+  clipSpeed,
+  getMedia,
+  getTrack,
+  incomingTransitionDuration,
+  transitionDuration,
+  type MediaAsset,
+  type Project,
+} from './project';
 
 export class AudioEngine {
   private ctx: AudioContext | null = null;
@@ -118,23 +129,67 @@ export class AudioEngine {
     if (run !== this.runId || !isPlaying()) return;
     const startTime = getTime();
     const baseWhen = ctx.currentTime + 0.04;
-    for (const clip of candidates) {
+    // Gain envelope (clip volume * fades * crossfade ramps) at timeline time t.
+    const gainAt = (clip: (typeof candidates)[number], inc: number, out: number, t: number) => {
+      let g = clip.volume;
+      const start = clip.start;
       const end = clipEnd(clip);
-      if (startTime >= end || !clip.mediaId) continue;
+      const fi = clipFadeIn(clip);
+      const fo = clipFadeOut(clip);
+      if (t >= start) {
+        if (fi > 0 && t < start + fi) g *= Math.max(0, Math.min(1, (t - start) / fi));
+        if (fo > 0 && t > end - fo) g *= Math.max(0, Math.min(1, (end - t) / fo));
+      }
+      if (inc > 0 && t < start) {
+        g *= Math.max(0, Math.min(1, (t - (start - inc)) / inc));
+      }
+      if (out > 0 && t > end - out) {
+        g *= Math.max(0, Math.min(1, (end - t) / out));
+      }
+      return Math.max(0, g);
+    };
+    for (const clip of candidates) {
+      if (!clip.mediaId) continue;
+      const inc = incomingTransitionDuration(project, clip);
+      const out = transitionDuration(project, clip);
+      const streamStart = clip.start - inc;
+      const streamEnd = clipEnd(clip) + inc;
+      if (startTime >= streamEnd) continue;
       const buf = buffers.get(clip.mediaId);
       if (!buf) continue;
-      const offsetInClip = Math.max(0, startTime - clip.start);
-      const when = baseWhen + Math.max(0, clip.start - startTime);
-      const offset = clip.sourceIn + offsetInClip;
-      const playDur = Math.min(clip.duration - offsetInClip, buf.duration - offset);
-      if (playDur <= 0.02 || offset >= buf.duration) continue;
+      const speed = clipSpeed(clip);
+      const offsetInStream = Math.max(0, startTime - streamStart);
+      const when = baseWhen + Math.max(0, streamStart - startTime);
+      const startOffset = clip.sourceIn + offsetInStream * speed;
+      const remainingTimeline = clip.duration + inc - offsetInStream;
+      const bufferDur = Math.min(remainingTimeline * speed, buf.duration - startOffset);
+      if (bufferDur / speed <= 0.02 || startOffset >= buf.duration) continue;
       const source = ctx.createBufferSource();
       source.buffer = buf;
+      // Preview speed: playbackRate changes pitch too (export uses atempo to keep pitch).
+      source.playbackRate.value = speed;
       const gain = ctx.createGain();
-      gain.gain.value = clip.volume;
       source.connect(gain);
       gain.connect(ctx.destination);
-      source.start(when, Math.max(0, offset), playDur);
+      const bps = new Set<number>([streamStart, clip.start, clipEnd(clip), streamEnd]);
+      const fi = clipFadeIn(clip);
+      const fo = clipFadeOut(clip);
+      if (fi > 0) bps.add(clip.start + fi);
+      if (fo > 0) bps.add(clipEnd(clip) - fo);
+      if (out > 0) bps.add(clipEnd(clip) - out);
+      const points = [...bps]
+        .filter((t) => t >= streamStart - 1e-6 && t <= streamEnd + 1e-6)
+        .sort((a, b) => a - b);
+      const t0 = Math.max(startTime, streamStart);
+      gain.gain.setValueAtTime(gainAt(clip, inc, out, t0), baseWhen);
+      for (const bp of points) {
+        if (bp <= t0 + 1e-6) continue;
+        gain.gain.linearRampToValueAtTime(
+          gainAt(clip, inc, out, bp),
+          baseWhen + (bp - t0),
+        );
+      }
+      source.start(when, Math.max(0, startOffset), bufferDur);
       source.onended = () => {
         try { source.disconnect(); gain.disconnect(); } catch {}
         this.nodes = this.nodes.filter((n) => n !== source);

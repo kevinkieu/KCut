@@ -360,6 +360,7 @@
               onpointerdown={onTrackBackgroundPointerDown}
             >
               {#each clipRowsByTrack[track.id] ?? [] as row (row.clip.id)}
+                {@const transitionSec = P.transitionDuration(editor.project, row.clip)}
                 <div
                   class={'clip kind-' + (row.clip.kind === 'text' ? 'text' : row.media?.kind ?? 'video') + (editor.selectedClipId === row.clip.id ? ' selected' : '') + (track.locked ? ' locked' : '') + (!row.clip.kind?.startsWith('text') && row.clip.mediaId && editor.isMediaMissing(row.clip.mediaId) ? ' missing' : '')}
                   role="button"
@@ -379,6 +380,34 @@
                   {#if row.clip.kind !== 'text' && row.media && row.media.kind !== 'image' && row.media.hasAudio && row.clip.mediaId && !editor.isMediaMissing(row.clip.mediaId)}
                     <ClipWaveform {editor} media={row.media} clip={row.clip} />
                   {/if}
+                  {#if P.clipFadeIn(row.clip) > 0}
+                    <div
+                      class="fade-overlay fade-in"
+                      style="width:{Math.max(2, P.clipFadeIn(row.clip) * editor.zoom)}px"
+                      title="Hiện dần {P.clipFadeIn(row.clip).toFixed(2)}s"
+                    ></div>
+                  {/if}
+                  {#if P.clipFadeOut(row.clip) > 0}
+                    <div
+                      class="fade-overlay fade-out"
+                      style="width:{Math.max(2, P.clipFadeOut(row.clip) * editor.zoom)}px"
+                      title="Mờ dần {P.clipFadeOut(row.clip).toFixed(2)}s"
+                    ></div>
+                  {/if}
+                  {#if row.clip.kind !== 'text' && track.kind === 'video'}
+                    {#if transitionSec > 0}
+                      <div
+                        class="transition-zone"
+                        style="width:{Math.max(6, transitionSec * editor.zoom)}px"
+                        title="Chuyển cảnh hòa trộn {transitionSec.toFixed(2)}s với clip kế tiếp"
+                      >⤫ {transitionSec.toFixed(2)}s</div>
+                    {:else if (row.clip.transitionToNext ?? 0) > 0.001}
+                      <div
+                        class="transition-inactive"
+                        title="Chuyển cảnh không hoạt động: clip kế tiếp không liền kề trên cùng track video"
+                      >⤫ lỗi</div>
+                    {/if}
+                  {/if}
                   <div
                     class="trim-handle left"
                     role="separator"
@@ -392,6 +421,9 @@
                       <span class="missing-pill">Thiếu file</span>
                     {/if}
                     <span class="clip-name">{row.clip.kind === 'text' ? (row.clip.text || 'Chữ').split('\n')[0] : row.media?.name ?? '?'}</span>
+                    {#if row.clip.kind !== 'text' && Math.abs(P.clipSpeed(row.clip) - 1) > 1e-3}
+                      <span class="clip-speed">{P.clipSpeed(row.clip)}×</span>
+                    {/if}
                     <span class="clip-dur">{formatDuration(row.clip.duration)}</span>
                   </div>
                   <div
@@ -640,6 +672,63 @@
     font-size: 10px;
     color: rgba(240, 246, 255, 0.8);
     font-variant-numeric: tabular-nums;
+  }
+  .clip-speed {
+    flex: 0 0 auto;
+    font-size: 9px;
+    font-weight: 700;
+    color: #fde68a;
+    background: rgba(0, 0, 0, 0.35);
+    border-radius: 3px;
+    padding: 0 3px;
+  }
+  .fade-overlay {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    pointer-events: none;
+    z-index: 1;
+  }
+  .fade-overlay.fade-in {
+    left: 0;
+    background: linear-gradient(90deg, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0));
+    clip-path: polygon(0 0, 100% 0, 0 100%);
+  }
+  .fade-overlay.fade-out {
+    right: 0;
+    background: linear-gradient(270deg, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0));
+    clip-path: polygon(100% 0, 0 0, 100% 100%);
+  }
+  .transition-zone {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: 9px;
+    font-weight: 700;
+    color: #fde68a;
+    background: repeating-linear-gradient(45deg, rgba(250, 204, 21, 0.35) 0 4px, rgba(250, 204, 21, 0.12) 4px 8px);
+    border-left: 1px dashed #fbbf24;
+    pointer-events: none;
+  }
+  .transition-inactive {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    z-index: 2;
+    font-size: 9px;
+    font-weight: 700;
+    color: #fecaca;
+    background: rgba(127, 29, 29, 0.85);
+    border-radius: 3px;
+    padding: 0 3px;
+    pointer-events: none;
   }
   .trim-handle {
     position: absolute;

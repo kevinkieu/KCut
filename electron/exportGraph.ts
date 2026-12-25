@@ -2,7 +2,14 @@
 // No Electron or filesystem side effects: everything here can be unit tested
 // and reused by headless export scripts.
 
-import { isTextClip } from '../src/lib/project';
+import {
+  clipFadeIn,
+  clipFadeOut,
+  clipSpeed,
+  incomingTransitionDuration,
+  isTextClip,
+  transitionDuration,
+} from '../src/lib/project';
 import type { CanvasSettings, Clip, MediaAsset, Project, Track } from '../src/lib/project';
 
 /** Placeholder replaced with the real ASS file path before FFmpeg runs. */
@@ -256,17 +263,20 @@ export function buildAssSubtitles(project: Project, width: number, height: numbe
     const bgOpacity = clamp(clip.backgroundOpacity ?? 0, 0, 1);
     const escaped = escapeAssText(clip.text ?? '');
     const timeRange = `${assTime(start)},${assTime(end)}`;
+    const fi = clipFadeIn(clip);
+    const fo = clipFadeOut(clip);
+    const fadTag = fi > 0 || fo > 0 ? `\\fad(${Math.round(fi * 1000)},${Math.round(fo * 1000)})` : '';
 
     if (bgOpacity > 0.01) {
       const padding = Math.max(1, Math.round((clip.outlineWidth ?? 0) + (clip.fontSize ?? 48) * 0.2) * fx);
       const bgColor = assColorBgr(clip.backgroundColor, [0, 0, 0]);
       const bgAlpha = assAlpha(opacity * bgOpacity);
       events.push(
-        `Dialogue: 0,${timeRange},Box,,0,0,0,,{\\an${align}\\pos(${ax},${ay})\\bord${padding}\\shad0\\3c&H${bgColor}&\\3a&H${bgAlpha}&\\1a&HFF&}${escaped}`,
+        `Dialogue: 0,${timeRange},Box,,0,0,0,,{\\an${align}\\pos(${ax},${ay})\\bord${padding}\\shad0\\3c&H${bgColor}&\\3a&H${bgAlpha}&\\1a&HFF&${fadTag}}${escaped}`,
       );
     }
     events.push(
-      `Dialogue: 1,${timeRange},Default,,0,0,0,,{\\an${align}\\pos(${ax},${ay})\\fn${fontFamily}\\fs${fontSize}\\b${clip.bold ? 1 : 0}\\c&H${textColor}&\\1a&H${textAlpha}&\\3c&H${outlineColor}&\\3a&H${textAlpha}&\\bord${num(outlineWidth)}\\shad0}${escaped}`,
+      `Dialogue: 1,${timeRange},Default,,0,0,0,,{\\an${align}\\pos(${ax},${ay})\\fn${fontFamily}\\fs${fontSize}\\b${clip.bold ? 1 : 0}\\c&H${textColor}&\\1a&H${textAlpha}&\\3c&H${outlineColor}&\\3a&H${textAlpha}&\\bord${num(outlineWidth)}\\shad0${fadTag}}${escaped}`,
     );
   }
 
@@ -295,7 +305,65 @@ function buildClipInputArgs(clip: Clip, media: MediaAsset, fps: number): string[
   if (media.kind === 'image') {
     return ['-loop', '1', '-framerate', String(fps), '-t', num(duration), '-i', media.path];
   }
-  return ['-ss', num(start), '-t', num(duration), '-i', media.path];
+  // Source span = timeline duration * speed (sourceIn/sourceOut hold source time).
+  const span = Math.max(0.001, clip.duration * clipSpeed(clip));
+  return ['-ss', num(start), '-t', num(span), '-i', media.path];
+}
+
+/** atempo chain that preserves pitch for any speed in 0.25..4. */
+export function atempoChain(speed: number): string[] {
+  let s = clamp(speed, 0.25, 4);
+  const parts: string[] = [];
+  while (s < 0.5 - 1e-9) {
+    parts.push('atempo=0.5');
+    s /= 0.5;
+  }
+  while (s > 2 + 1e-9) {
+    parts.push('atempo=2');
+    s /= 2;
+  }
+  if (Math.abs(s - 1) > 1e-6) parts.push(`atempo=${num(s, 5)}`);
+  return parts;
+}
+
+function slideClips(project: Project, trackId: string): Clip[] {
+  return clipsSorted(project, trackId).filter((c) => !isTextClip(c));
+}
+
+interface TransitionRun {
+  clips: Clip[];
+  start: number;
+  end: number;
+}
+
+/** Groups of contiguous clips on one track linked by active transitions (>= 2 clips). */
+function transitionRuns(project: Project, clips: Clip[]): TransitionRun[] {
+  const runs: Clip[][] = [];
+  let current: Clip[] = [];
+  for (let i = 0; i < clips.length; i++) {
+    const c = clips[i];
+    if (i > 0) {
+      const prev = clips[i - 1];
+      const linked =
+        Math.abs(prev.start + prev.duration - c.start) <= 1e-4 &&
+        transitionDuration(project, prev) > 0;
+      if (linked) {
+        if (!current.length) current = [prev];
+        current.push(c);
+        continue;
+      }
+    }
+    if (current.length) {
+      runs.push(current);
+      current = [];
+    }
+  }
+  if (current.length) runs.push(current);
+  return runs.map((cl) => ({
+    clips: cl,
+    start: cl[0].start,
+    end: cl[cl.length - 1].start + cl[cl.length - 1].duration,
+  }));
 }
 
 export function buildExportGraph(project: Project, opts: BuildExportOptions): ExportGraph {
@@ -348,14 +416,10 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
   }
 
   // ----- video graph -----
+  let fxCounter = 0;
+  const nextFxLabel = (prefix: string) => `${prefix}${fxCounter++}`;
   const canvasAspect = project.canvas.width / project.canvas.height;
-  filterLines.push(`color=c=black:s=${width}x${height}:r=${num(fps)}:d=${num(duration)},format=yuv420p[base]`);
-
-  let currentVideo = 'base';
-  let videoLabelIndex = 0;
-  for (const clip of videoClips) {
-    const input = inputMap.get(clip.id)!;
-    const { media } = input;
+  const geometryFor = (clip: Clip, media: MediaAsset) => {
     const mediaAspect =
       media.width > 0 && media.height > 0 ? media.width / media.height : canvasAspect;
     let fitW: number;
@@ -371,26 +435,146 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
     const outH = roundEven(fitH * clip.scale * factor);
     const cx = width / 2 + clip.x * factor;
     const cy = height / 2 + clip.y * factor;
-    const overlayX = Math.round(cx - outW / 2);
-    const overlayY = Math.round(cy - outH / 2);
-    const opacity = clamp(clip.opacity, 0, 1);
-    const localLabel = `vc${videoLabelIndex}`;
-    videoLabelIndex += 1;
-    const clipDur = Math.max(0.001, clip.duration);
+    return {
+      outW,
+      outH,
+      overlayX: Math.round(cx - outW / 2),
+      overlayY: Math.round(cy - outH / 2),
+    };
+  };
 
-    filterLines.push(
-      `[${input.index}:v]setpts=PTS-STARTPTS,trim=duration=${num(clipDur)},` +
-        `setpts=PTS-STARTPTS,scale=${outW}:${outH}:flags=bicubic,setsar=1,fps=${num(fps)},` +
-        `format=rgba,colorchannelmixer=aa=${num(opacity)},` +
-        `setpts=PTS+${num(clip.start)}/TB[${localLabel}]`,
+  filterLines.push(`color=c=black:s=${width}x${height}:r=${num(fps)}:d=${num(duration)},format=yuv420p[base]`);
+
+  /**
+   * Builds the per-clip video filter chain up to (but excluding) opacity/positioning.
+   * `inc` is the incoming crossfade length: the stream is extended by `inc` seconds
+   * with a frozen last frame (tpad clone) and local effect times shift by `inc`.
+   */
+  const videoBaseChain = (
+    input: ClipInput,
+    clip: Clip,
+    media: MediaAsset,
+    inc: number,
+    role: 'main' | 'overlay',
+  ): string => {
+    const geometry = geometryFor(clip, media);
+    const isImage = media.kind === 'image';
+    const speed = clipSpeed(clip);
+    const parts: string[] = [];
+    parts.push(
+      !isImage && Math.abs(speed - 1) > 1e-6
+        ? `[${input.index}:v]setpts=(PTS-STARTPTS)/${num(speed)}`
+        : `[${input.index}:v]setpts=PTS-STARTPTS`,
     );
+    parts.push(`trim=duration=${num(clip.duration)}`, 'setpts=PTS-STARTPTS');
+    parts.push(
+      `scale=${geometry.outW}:${geometry.outH}:flags=bicubic`,
+      'setsar=1',
+      `fps=${num(fps)}`,
+      'format=rgba',
+    );
+    if (inc > 0) parts.push(`tpad=stop_mode=clone:stop_duration=${num(inc)}`);
+    const alpha = role === 'overlay';
+    const fi = clipFadeIn(clip);
+    const fo = clipFadeOut(clip);
+    if (alpha && inc > 0) parts.push(`fade=t=in:st=0:d=${num(inc)}:alpha=1`);
+    if (fi > 0) {
+      parts.push(
+        `fade=t=in:st=${num(inc)}:d=${num(fi)}${alpha ? ':alpha=1' : ':color=black'}`,
+      );
+    }
+    if (fo > 0) {
+      parts.push(
+        `fade=t=out:st=${num(inc + clip.duration - fo)}:d=${num(fo)}${alpha ? ':alpha=1' : ':color=black'}`,
+      );
+    }
+    return parts.join(',');
+  };
 
+  let currentVideo = 'base';
+  let videoLabelIndex = 0;
+
+  const mainTrackId = videoTracks.length ? videoTracks[0].id : null;
+  const trackClips = new Map<string, Clip[]>();
+  for (const track of videoTracks) {
+    trackClips.set(track.id, slideClips(project, track.id));
+  }
+  const mainRuns = mainTrackId ? transitionRuns(project, trackClips.get(mainTrackId) ?? []) : [];
+  const mainRunIds = new Set<string>();
+  for (const run of mainRuns) for (const c of run.clips) mainRunIds.add(c.id);
+
+  // Main track (V1): transition runs become xfade chains on full-canvas layers.
+  for (const run of mainRuns) {
+    const layerLabels: string[] = [];
+    for (const clip of run.clips) {
+      const input = inputMap.get(clip.id)!;
+      const inc = incomingTransitionDuration(project, clip);
+      const streamDur = clip.duration + inc;
+      const clipLabel = nextFxLabel('fxc');
+      filterLines.push(`${videoBaseChain(input, clip, input.media, inc, 'main')}[${clipLabel}]`);
+      const bgLabel = nextFxLabel('fxbg');
+      filterLines.push(
+        `color=c=black@0:s=${width}x${height}:r=${num(fps)}:d=${num(streamDur)},format=rgba[${bgLabel}]`,
+      );
+      const geometry = geometryFor(clip, input.media);
+      const layLabel = nextFxLabel('fxly');
+      filterLines.push(
+        `[${bgLabel}][${clipLabel}]overlay=x=${geometry.overlayX}:y=${geometry.overlayY}:shortest=1:format=auto[${layLabel}]`,
+      );
+      layerLabels.push(layLabel);
+    }
+    let chain = layerLabels[0];
+    for (let k = 1; k < run.clips.length; k++) {
+      const clip = run.clips[k];
+      const inc = incomingTransitionDuration(project, clip);
+      const chainLabel = nextFxLabel('fxch');
+      if (inc > 0) {
+        const offset = clip.start - inc - run.start;
+        filterLines.push(
+          `[${chain}][${layerLabels[k]}]xfade=transition=fade:duration=${num(inc)}:offset=${num(offset)}[${chainLabel}]`,
+        );
+      } else {
+        filterLines.push(
+          `[${chain}][${layerLabels[k]}]concat=n=2:v=1:a=0[${chainLabel}]`,
+        );
+      }
+      chain = chainLabel;
+    }
+    const shifted = nextFxLabel('fxp');
+    filterLines.push(`[${chain}]setpts=PTS+${num(run.start)}/TB[${shifted}]`);
     const nextLabel = `vov${videoLabelIndex}`;
-    const enable = `between(t,${num(clip.start)},${num(clip.start + clipDur)})`;
+    videoLabelIndex += 1;
+    const enable = `between(t,${num(run.start)},${num(run.end)})`;
     filterLines.push(
-      `[${currentVideo}][${localLabel}]overlay=x=${overlayX}:y=${overlayY}:eof_action=pass:enable='${enable}'[${nextLabel}]`,
+      `[${currentVideo}][${shifted}]overlay=x=0:y=0:eof_action=pass:enable='${enable}'[${nextLabel}]`,
     );
     currentVideo = nextLabel;
+  }
+
+  for (const track of videoTracks) {
+    const role: 'main' | 'overlay' = track.id === mainTrackId ? 'main' : 'overlay';
+    for (const clip of trackClips.get(track.id) ?? []) {
+      if (mainRunIds.has(clip.id)) continue;
+      const input = inputMap.get(clip.id)!;
+      const inc = incomingTransitionDuration(project, clip);
+      const geometry = geometryFor(clip, input.media);
+      const opacity = clamp(clip.opacity, 0, 1);
+      const localLabel = `vc${videoLabelIndex}`;
+      videoLabelIndex += 1;
+      const clipDur = Math.max(0.001, clip.duration);
+      const streamStart = clip.start - inc;
+      filterLines.push(
+        `${videoBaseChain(input, clip, input.media, inc, role)},colorchannelmixer=aa=${num(opacity)},` +
+          `setpts=PTS+${num(streamStart)}/TB[${localLabel}]`,
+      );
+
+      const nextLabel = `vov${videoLabelIndex}`;
+      const enable = `between(t,${num(streamStart)},${num(clip.start + clipDur)})`;
+      filterLines.push(
+        `[${currentVideo}][${localLabel}]overlay=x=${geometry.overlayX}:y=${geometry.overlayY}:eof_action=pass:enable='${enable}'[${nextLabel}]`,
+      );
+      currentVideo = nextLabel;
+    }
   }
   if (assContent) {
     filterLines.push(`[${currentVideo}]ass=filename='${ASS_FILENAME_PLACEHOLDER}'[vpre]`);
@@ -406,9 +590,70 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
 
   // ----- audio graph -----
   const audioLabels: string[] = [];
+  let audioIndex = 0;
+  const pushAudioLabel = () => {
+    const label = `a${audioIndex}`;
+    audioIndex += 1;
+    audioLabels.push(`[${label}]`);
+    return label;
+  };
+
+  // Main-track (V1) transition runs: acrossfade chain matching the video xfade.
+  if (mainTrackId) {
+    const mainTrack = trackById.get(mainTrackId);
+    if (mainTrack && !mainTrack.muted) {
+      for (const run of mainRuns) {
+        const streamLabels: string[] = [];
+        for (const clip of run.clips) {
+          const input = inputMap.get(clip.id)!;
+          const inc = incomingTransitionDuration(project, clip);
+          const dur = Math.max(0.001, clip.duration);
+          const volume = clamp(clip.volume, 0, 1);
+          const label = nextFxLabel('fxa');
+          const canSound = input.media.kind === 'video' && input.media.hasAudio && volume > 0;
+          if (canSound) {
+            const parts: string[] = [`[${input.index}:a]asetpts=PTS-STARTPTS`];
+            parts.push(...atempoChain(clipSpeed(clip)));
+            parts.push(`atrim=duration=${num(dur)}`);
+            const fi = clipFadeIn(clip);
+            const fo = clipFadeOut(clip);
+            if (fi > 0) parts.push(`afade=t=in:st=${num(inc)}:d=${num(fi)}`);
+            if (fo > 0) parts.push(`afade=t=out:st=${num(inc + dur - fo)}:d=${num(fo)}`);
+            parts.push(`volume=${num(volume)}`, 'aresample=48000', 'aformat=channel_layouts=stereo');
+            if (inc > 0) parts.push(`apad=pad_dur=${num(inc)}`);
+            filterLines.push(`${parts.join(',')}[${label}]`);
+          } else {
+            filterLines.push(
+              `anullsrc=r=48000:cl=stereo,atrim=duration=${num(dur + inc)},asetpts=PTS-STARTPTS[${label}]`,
+            );
+          }
+          streamLabels.push(label);
+        }
+        let chain = streamLabels[0];
+        for (let k = 1; k < run.clips.length; k++) {
+          const clip = run.clips[k];
+          const inc = incomingTransitionDuration(project, clip);
+          const chainLabel = nextFxLabel('fxac');
+          if (inc > 0) {
+            filterLines.push(
+              `[${chain}][${streamLabels[k]}]acrossfade=d=${num(inc)}:c1=tri:c2=tri[${chainLabel}]`,
+            );
+          } else {
+            filterLines.push(`[${chain}][${streamLabels[k]}]concat=n=2:v=0:a=1[${chainLabel}]`);
+          }
+          chain = chainLabel;
+        }
+        const outLabel = pushAudioLabel();
+        const delayMs = Math.max(0, Math.round(run.start * 1000));
+        filterLines.push(`[${chain}]adelay=${delayMs}:all=1[${outLabel}]`);
+      }
+    }
+  }
+
   // Video clips with audio (V1/V2), then A1 audio clips.
   const audioSources: ClipInput[] = [];
   for (const clip of videoClips) {
+    if (mainRunIds.has(clip.id)) continue;
     const input = inputMap.get(clip.id)!;
     if (input.track.muted) continue;
     if (input.media.kind !== 'video' || !input.media.hasAudio) continue;
@@ -423,19 +668,31 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
     audioSources.push(input);
   }
 
-  let audioIndex = 0;
   for (const input of audioSources) {
     const { clip, index } = input;
     const clipDur = Math.max(0.001, clip.duration);
     const volume = clamp(clip.volume, 0, 1);
-    const delayMs = Math.max(0, Math.round(clip.start * 1000));
-    const label = `a${audioIndex}`;
-    audioIndex += 1;
-    audioLabels.push(`[${label}]`);
-    filterLines.push(
-      `[${index}:a]asetpts=PTS-STARTPTS,atrim=duration=${num(clipDur)},volume=${num(volume)},` +
-        `aresample=48000,aformat=channel_layouts=stereo,adelay=${delayMs}:all=1[${label}]`,
-    );
+    const track = input.track;
+    const isOverlayTrack = track.kind === 'video' && track.id !== mainTrackId;
+    const inc = isOverlayTrack ? incomingTransitionDuration(project, clip) : 0;
+    const out = isOverlayTrack ? transitionDuration(project, clip) : 0;
+    const parts: string[] = [`[${index}:a]asetpts=PTS-STARTPTS`];
+    parts.push(...atempoChain(clipSpeed(clip)));
+    parts.push(`atrim=duration=${num(clipDur)}`);
+    if (inc > 0) {
+      parts.push(`apad=pad_dur=${num(inc)}`);
+      parts.push(`afade=t=in:st=0:d=${num(inc)}`);
+    }
+    const fi = clipFadeIn(clip);
+    const fo = clipFadeOut(clip);
+    if (fi > 0) parts.push(`afade=t=in:st=${num(inc)}:d=${num(fi)}`);
+    if (fo > 0) parts.push(`afade=t=out:st=${num(inc + clipDur - fo)}:d=${num(fo)}`);
+    if (out > 0) parts.push(`afade=t=out:st=${num(inc + clipDur - out)}:d=${num(out)}`);
+    parts.push(`volume=${num(volume)}`, 'aresample=48000', 'aformat=channel_layouts=stereo');
+    const delayMs = Math.max(0, Math.round((clip.start - inc) * 1000));
+    parts.push(`adelay=${delayMs}:all=1`);
+    const label = pushAudioLabel();
+    filterLines.push(`${parts.join(',')}[${label}]`);
   }
 
   if (audioLabels.length === 0) {

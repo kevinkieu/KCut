@@ -12,7 +12,7 @@
 
   const W = 960;
   const H = 540;
-  const MAX_LAYERS = 4;
+  const MAX_LAYERS = 6;
 
   let canvasEl: HTMLCanvasElement;
   let gl: WebGL2RenderingContext | null = null;
@@ -275,10 +275,11 @@
     clip: Clip,
     canvasW: number,
     canvasH: number,
+    t: number,
   ) {
     const text = clip.text ?? '';
     if (!text.trim()) return;
-    const opacity = Math.min(1, Math.max(0, clip.opacity));
+    const opacity = Math.min(1, Math.max(0, clip.opacity)) * P.clipFadeFactor(clip, t);
     if (opacity <= 0.001) return;
     const sx = W / canvasW;
     const sy = H / canvasH;
@@ -361,7 +362,7 @@
     const project = editor.project;
     // Bottom-to-top: project.tracks is [V2, V1, A1]; reverse video tracks -> V1 then V2.
     const videoTracks = project.tracks.filter((tr) => tr.kind === 'video').slice().reverse();
-    const layers: { clip: Clip; media: MediaAsset }[] = [];
+    const layers: { clip: Clip; media: MediaAsset; transitionAlpha: number }[] = [];
     let missingName = '';
     for (const track of videoTracks) {
       const clip = P.clipAtTime(project, track.id, t);
@@ -372,7 +373,19 @@
         missingName = media.name;
         continue;
       }
-      layers.push({ clip, media });
+      layers.push({ clip, media, transitionAlpha: 1 });
+      // Crossfade window: last d seconds of this clip blend into the next adjacent clip.
+      const d = P.transitionDuration(project, clip);
+      if (d > 0) {
+        const next = P.adjacentNextClip(project, clip);
+        if (next && t >= next.start - d && t < next.start) {
+          const nextMedia = next.mediaId ? P.getMedia(project, next.mediaId) : undefined;
+          if (nextMedia && !editor.isMediaMissing(nextMedia.id)) {
+            const progress = Math.min(1, Math.max(0, (t - (next.start - d)) / d));
+            layers.push({ clip: next, media: nextMedia, transitionAlpha: progress });
+          }
+        }
+      }
     }
     missingNotice = missingName;
     activeLayerCount = layers.length;
@@ -381,7 +394,7 @@
     const canvasAspect = project.canvas.width / project.canvas.height;
     let layerIndex = 0;
 
-    for (const { clip, media } of layers) {
+    for (const { clip, media, transitionAlpha } of layers) {
       if (layerIndex >= MAX_LAYERS) break;
       const entry = await loadMediaEntry(media);
       if (!entry) continue;
@@ -405,9 +418,15 @@
         ctx.drawImage(entry.bitmap, 0, 0, cw, ch);
         drew = true;
       } else if (entry.kind === 'video' && entry.video) {
+        // speed: source time advances by (timeline offset * speed). Incoming
+        // crossfade clips start early (at start - inc) and freeze after sourceOut.
+        const speed = P.clipSpeed(clip);
+        const inc = P.incomingTransitionDuration(project, clip);
+        const streamStart = clip.start - inc;
+        const rawSource = clip.sourceIn + (t - streamStart) * speed;
         const sourceTime = Math.min(
           Math.max(clip.sourceIn, clip.sourceOut - 0.0005),
-          Math.max(clip.sourceIn, clip.sourceIn + (t - clip.start)),
+          Math.max(clip.sourceIn, rawSource),
         );
         const sample = playing
           ? await getPlayingSample(clip, entry.video, sourceTime)
@@ -436,7 +455,9 @@
       const x1 = ((cx + baseW / 2) / W) * 2 - 1;
       const yTop = 1 - ((cy - baseH / 2) / H) * 2;
       const yBot = 1 - ((cy + baseH / 2) / H) * 2;
-      drawLayer(textures[layerIndex], clip.opacity, x0, yBot, x1, yTop);
+      const alpha =
+        Math.max(0, Math.min(1, clip.opacity)) * P.clipFadeFactor(clip, t) * transitionAlpha;
+      drawLayer(textures[layerIndex], alpha, x0, yBot, x1, yTop);
       layerIndex += 1;
     }
 
@@ -449,7 +470,7 @@
       for (const track of textTracks) {
         const clip = P.clipAtTime(project, track.id, t);
         if (!clip) continue;
-        drawTextClip(tctx, clip, project.canvas.width, project.canvas.height);
+        drawTextClip(tctx, clip, project.canvas.width, project.canvas.height, t);
         anyText = true;
       }
       if (anyText) {
