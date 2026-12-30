@@ -1,5 +1,5 @@
 import { app, BrowserWindow, ipcMain, dialog, shell, screen, globalShortcut } from 'electron';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -12,7 +12,23 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { Recorder, recordingsDir } from './recorder';
+import {
+  Recorder,
+  recordingsDir,
+  readRecorderSettings,
+  writeRecorderSettings,
+  mergeRecorderSettings,
+  recorderSettingsPath,
+  listPactlSources,
+  splitAudioSources,
+  listWindowsSystem,
+  resolveCaptureArea,
+  regionPickerHtml,
+  type RecorderSettings,
+  type CaptureRect,
+  type WindowInfo,
+  type RecorderFinal,
+} from './recorder';
 import { deserializeProject, projectDuration, type Project } from '../src/lib/project';
 import {
   applyAssPath,
@@ -404,23 +420,15 @@ app.whenReady().then(() => {
   const testSecs = Number(process.env.KCUT_TEST_RECORD_SECONDS || 0);
   if (testSecs > 0) {
     const outFile = process.env.KCUT_TEST_RECORD_OUT || '';
+    const viaShortcut = process.env.KCUT_TEST_RECORD_VIA_SHORTCUT === '1';
     setTimeout(() => {
       void (async () => {
-        const disp = primaryDisplayInfo();
-        const started = await recorder.start({
-          display: process.env.DISPLAY || ':0',
-          width: disp.width,
-          height: disp.height,
-          fps: 60,
-          bitrateMbps: 12,
-          desktopAudio: true,
-          micAudio: true,
-        });
-        await notifyRecordState();
+        const started = viaShortcut ? await toggleShortcutRecording() : await startRecordingFromSettings();
+        if (!viaShortcut) await notifyRecordState();
         setTimeout(() => {
           void (async () => {
-            const final = await recorder.stop();
-            await notifyRecordState();
+            const final = viaShortcut ? await toggleShortcutRecording() : await recorder.stop();
+            if (!viaShortcut) await notifyRecordState();
             const result = { started, final };
             if (outFile) {
               try { writeFileSync(outFile, JSON.stringify(result, null, 2), 'utf8'); } catch {}
@@ -921,6 +929,130 @@ function primaryDisplayInfo() {
   return { width: size.width, height: size.height };
 }
 
+function runCaptureSync(cmd: string, args: string[]): string {
+  try {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 2000 });
+    return r.status === 0 ? r.stdout : '';
+  } catch {
+    return '';
+  }
+}
+
+function hasCommand(cmd: string): boolean {
+  try {
+    return spawnSync('which', [cmd], { encoding: 'utf8', timeout: 1000 }).status === 0;
+  } catch {
+    return false;
+  }
+}
+
+function loadRecorderSettingsFile(): RecorderSettings {
+  return readRecorderSettings(recorderSettingsPath(app.getPath('userData')));
+}
+
+function saveRecorderSettingsFile(patch: any, replace = false): RecorderSettings {
+  const file = recorderSettingsPath(app.getPath('userData'));
+  const base = replace ? readRecorderSettings('') : readRecorderSettings(file);
+  const next = mergeRecorderSettings(base, patch);
+  return writeRecorderSettings(file, next);
+}
+
+function availableWindows(): { windows: WindowInfo[]; source: string } {
+  const disp = primaryDisplayInfo();
+  return listWindowsSystem(runCaptureSync, hasCommand, disp);
+}
+
+function openRegionPicker(): Promise<CaptureRect | null> {
+  return new Promise((resolve) => {
+    const d = screen.getPrimaryDisplay();
+    const b = d.bounds;
+    const win = new BrowserWindow({
+      x: b.x,
+      y: b.y,
+      width: b.width,
+      height: b.height,
+      frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      hasShadow: false,
+      show: false,
+      webPreferences: { nodeIntegration: true, contextIsolation: false, sandbox: false },
+    });
+    let done = false;
+    const finish = (rect: CaptureRect | null) => {
+      if (done) return;
+      done = true;
+      ipcMain.removeListener('record:region-picked', onPicked);
+      try {
+        if (!win.isDestroyed()) win.close();
+      } catch {}
+      resolve(rect);
+    };
+    const onPicked = (ev: any, rect: any) => {
+      if (ev.sender !== win.webContents) return;
+      if (!rect || typeof rect !== 'object') return finish(null);
+      const x = Math.max(0, Math.floor(Number(rect.x) || 0));
+      const y = Math.max(0, Math.floor(Number(rect.y) || 0));
+      const width = Math.floor(Number(rect.width) || 0);
+      const height = Math.floor(Number(rect.height) || 0);
+      if (width < 10 || height < 10) return finish(null);
+      finish({ x: x + b.x, y: y + b.y, width, height });
+    };
+    ipcMain.on('record:region-picked', onPicked);
+    win.on('closed', () => finish(null));
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(regionPickerHtml()));
+    win.once('ready-to-show', () => {
+      if (win.isDestroyed()) return;
+      win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
+      win.show();
+      win.focus();
+    });
+  });
+}
+
+async function startRecordingFromSettings(patch?: any): Promise<RecorderFinal> {
+  const settings = patch ? saveRecorderSettingsFile(patch) : loadRecorderSettingsFile();
+  const disp = primaryDisplayInfo();
+  const winList = availableWindows().windows;
+  const cap = resolveCaptureArea(settings, disp, winList);
+  const res = await recorder.start({
+    display: process.env.DISPLAY || ':0',
+    x: cap.x,
+    y: cap.y,
+    width: cap.width,
+    height: cap.height,
+    fps: settings.fps,
+    bitrateMbps: settings.bitrateMbps,
+    desktopAudio: settings.desktopAudio,
+    micAudio: settings.micAudio,
+    desktopSource: settings.desktopSource ?? undefined,
+    micSource: settings.micSource ?? undefined,
+  });
+  if (cap.warnings.length) {
+    res.warnings = [...cap.warnings, ...(res.warnings || [])];
+  }
+  return res;
+}
+
+async function toggleShortcutRecording(): Promise<RecorderFinal | null> {
+  if (recorder.active) {
+    const final = await recorder.stop();
+    await notifyRecordState();
+    return final;
+  }
+  const res = await startRecordingFromSettings();
+  await notifyRecordState();
+  return res;
+}
+
 ipcMain.handle('media:audioStreams', async (_e, filePath: string) => {
   if (!filePath || typeof filePath !== 'string' || !existsSync(filePath)) return 0;
   try {
@@ -940,16 +1072,7 @@ async function notifyRecordState() {
 }
 
 ipcMain.handle('record:start', async (_e, options: any) => {
-  const disp = primaryDisplayInfo();
-  const res = await recorder.start({
-    display: process.env.DISPLAY || ':0',
-    width: disp.width,
-    height: disp.height,
-    fps: options?.fps === 30 ? 30 : 60,
-    bitrateMbps: options?.bitrateMbps === 8 || options?.bitrateMbps === 20 ? options.bitrateMbps : 12,
-    desktopAudio: options?.desktopAudio !== false,
-    micAudio: options?.micAudio !== false,
-  });
+  const res = await startRecordingFromSettings(options);
   await notifyRecordState();
   return res;
 });
@@ -962,6 +1085,19 @@ ipcMain.handle('record:stop', async () => {
 
 ipcMain.handle('record:status', async () => ({ recording: recorder.active, status: recorder.status() }));
 
+ipcMain.handle('record:settings:get', async () => loadRecorderSettingsFile());
+
+ipcMain.handle('record:settings:set', async (_e, patch: any) => saveRecorderSettingsFile(patch));
+
+ipcMain.handle('record:sources', async () => {
+  const sources = listPactlSources(runCaptureSync);
+  return splitAudioSources(sources);
+});
+
+ipcMain.handle('record:windows', async () => availableWindows());
+
+ipcMain.handle('record:pickRegion', async () => openRegionPicker());
+
 app.on('before-quit', () => {
   globalShortcut.unregisterAll();
   recorder.killNow();
@@ -970,15 +1106,7 @@ app.on('before-quit', () => {
 app.whenReady().then(() => {
   try {
     globalShortcut.register('Control+Shift+R', () => {
-      void (async () => {
-        if (recorder.active) {
-          await recorder.stop();
-        } else {
-          const disp = primaryDisplayInfo();
-          await recorder.start({ display: process.env.DISPLAY || ':0', width: disp.width, height: disp.height, fps: 60, bitrateMbps: 12, desktopAudio: true, micAudio: true });
-        }
-        await notifyRecordState();
-      })();
+      void toggleShortcutRecording().catch(() => {});
     });
   } catch {}
 });

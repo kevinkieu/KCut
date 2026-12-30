@@ -41,6 +41,47 @@ export interface RecorderOptions {
   bitrateMbps: 8 | 12 | 20;
   desktopAudio: boolean;
   micAudio: boolean;
+  desktopSource?: string | null;
+  micSource?: string | null;
+}
+
+export interface CaptureRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface RecorderCaptureSettings {
+  mode: 'full' | 'region' | 'window';
+  region: CaptureRect | null;
+  windowId: string | null;
+  windowTitle: string | null;
+  windowRect: CaptureRect | null;
+}
+
+export interface RecorderSettings {
+  fps: 30 | 60;
+  bitrateMbps: 8 | 12 | 20;
+  desktopAudio: boolean;
+  micAudio: boolean;
+  desktopSource: string | null;
+  micSource: string | null;
+  capture: RecorderCaptureSettings;
+}
+
+export interface AudioSourceInfo {
+  name: string;
+  description: string;
+}
+
+export interface WindowInfo {
+  id: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface RecorderProgress {
@@ -112,6 +153,11 @@ export interface KCutAPI {
   recordStart: (options: RecorderOptions) => Promise<RecorderResult>;
   recordStop: () => Promise<RecorderResult>;
   recordStatus: () => Promise<{ recording: boolean; status: RecorderProgress | null }>;
+  recordGetSettings: () => Promise<RecorderSettings>;
+  recordSetSettings: (patch: Partial<RecorderSettings>) => Promise<RecorderSettings>;
+  recordListSources: () => Promise<{ desktop: AudioSourceInfo[]; mic: AudioSourceInfo[] }>;
+  recordListWindows: () => Promise<{ windows: WindowInfo[]; source: string }>;
+  recordPickRegion: () => Promise<CaptureRect | null>;
   onRecordProgress: (cb: (p: RecorderProgress) => void) => () => void;
   onRecordState: (cb: (s: { recording: boolean; status: RecorderProgress | null }) => void) => () => void;
 }

@@ -6,7 +6,7 @@ import {
   spawnSync,
   type ChildProcess,
 } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -17,6 +17,9 @@ export interface RecorderOptions {
   display: string;
   width: number;
   height: number;
+  /** Optional x11grab capture offset (X11 screen coordinates). */
+  x?: number;
+  y?: number;
   fps: RecorderFps;
   bitrateMbps: RecorderBitrate;
   video: boolean;
@@ -61,6 +64,408 @@ export function evenDim(v: number): number {
   return n % 2 === 0 ? n : n - 1;
 }
 
+export interface CaptureRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** x11grab input string; offsets are only appended when a region/window offset is set. */
+export function displayInput(display: string, x?: number, y?: number): string {
+  const dx = Math.max(0, Math.floor(Number(x) || 0));
+  const dy = Math.max(0, Math.floor(Number(y) || 0));
+  if (dx === 0 && dy === 0) return display;
+  return `${display}.0+${dx},${dy}`;
+}
+
+export interface RecorderCaptureSettings {
+  mode: 'full' | 'region' | 'window';
+  region: CaptureRect | null;
+  windowId: string | null;
+  windowTitle: string | null;
+  windowRect: CaptureRect | null;
+}
+
+export interface RecorderSettings {
+  fps: RecorderFps;
+  bitrateMbps: RecorderBitrate;
+  desktopAudio: boolean;
+  micAudio: boolean;
+  desktopSource: string | null;
+  micSource: string | null;
+  capture: RecorderCaptureSettings;
+}
+
+export const DEFAULT_RECORDER_SETTINGS: RecorderSettings = {
+  fps: 60,
+  bitrateMbps: 12,
+  desktopAudio: true,
+  micAudio: true,
+  desktopSource: null,
+  micSource: null,
+  capture: { mode: 'full', region: null, windowId: null, windowTitle: null, windowRect: null },
+};
+
+function normalizeRect(raw: any): CaptureRect | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const toInt = (v: any, fallback: number) => {
+    const n = Math.floor(Number(v));
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const width = evenDim(toInt(raw.width, 0));
+  const height = evenDim(toInt(raw.height, 0));
+  if (width < 2 || height < 2) return null;
+  return { x: Math.max(0, toInt(raw.x, 0)), y: Math.max(0, toInt(raw.y, 0)), width, height };
+}
+
+/** Validates/normalizes persisted or incoming settings. Unknown/invalid values fall back to first-run defaults. */
+export function normalizeRecorderSettings(raw: any): RecorderSettings {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const cap = r.capture && typeof r.capture === 'object' ? r.capture : {};
+  const mode = cap.mode === 'region' || cap.mode === 'window' ? cap.mode : 'full';
+  const region = normalizeRect(cap.region);
+  const windowRect = normalizeRect(cap.windowRect);
+  const strOrNull = (v: any) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  return {
+    fps: r.fps === 30 ? 30 : 60,
+    bitrateMbps: r.bitrateMbps === 8 || r.bitrateMbps === 20 ? r.bitrateMbps : 12,
+    desktopAudio: r.desktopAudio !== false,
+    micAudio: r.micAudio !== false,
+    desktopSource: strOrNull(r.desktopSource),
+    micSource: strOrNull(r.micSource),
+    capture: {
+      mode: mode === 'region' && !region ? 'full' : mode === 'window' && !windowRect && !strOrNull(cap.windowId) ? 'full' : mode,
+      region,
+      windowId: strOrNull(cap.windowId),
+      windowTitle: strOrNull(cap.windowTitle),
+      windowRect,
+    },
+  };
+}
+
+export function recorderSettingsPath(userDataDir: string): string {
+  return path.join(userDataDir, 'recorder-settings.json');
+}
+
+export function readRecorderSettings(file: string): RecorderSettings {
+  try {
+    if (existsSync(file)) {
+      return normalizeRecorderSettings(JSON.parse(readFileSync(file, 'utf8')));
+    }
+  } catch {}
+  return normalizeRecorderSettings(null);
+}
+
+export function writeRecorderSettings(file: string, settings: RecorderSettings): RecorderSettings {
+  const normalized = normalizeRecorderSettings(settings);
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, JSON.stringify(normalized, null, 2), 'utf8');
+    renameSync(tmp, file);
+  } catch {}
+  return normalized;
+}
+
+export function mergeRecorderSettings(base: RecorderSettings, patch: any): RecorderSettings {
+  const p = patch && typeof patch === 'object' ? patch : {};
+  const merged: any = { ...base, ...p };
+  if (p.capture && typeof p.capture === 'object') {
+    merged.capture = { ...base.capture, ...p.capture };
+  }
+  return normalizeRecorderSettings(merged);
+}
+
+export interface WindowInfo {
+  id: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Parses `wmctrl -lGp` lines: id desktop pid x y w h host title... */
+export function parseWmctrlList(out: string): WindowInfo[] {
+  const res: WindowInfo[] = [];
+  for (const line of out.split('\n')) {
+    const m = line.trim().match(/^(0x[0-9a-fA-F]+)\s+-?\d+\s+(?:\d+\s+)?(-?\d+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s+\S+\s*(.*)$/);
+    if (!m) continue;
+    res.push({
+      id: m[1],
+      x: Number(m[2]),
+      y: Number(m[3]),
+      width: Number(m[4]),
+      height: Number(m[5]),
+      title: m[6].trim(),
+    });
+  }
+  return res;
+}
+
+/** Parses `xdotool getwindowgeometry --shell` output. */
+export function parseXdotoolGeometry(out: string): CaptureRect | null {
+  const get = (key: string) => {
+    const m = out.match(new RegExp(`^${key}=(-?\\d+)`, 'm'));
+    return m ? Number(m[1]) : null;
+  };
+  const x = get('X');
+  const y = get('Y');
+  const width = get('WIDTH');
+  const height = get('HEIGHT');
+  if (x === null || y === null || width === null || height === null) return null;
+  return { x, y, width, height };
+}
+
+/** Parses the root tree from `xwininfo -root -tree` into absolute window rects (top-level children only). */
+export function parseXwininfoTree(out: string): WindowInfo[] {
+  const res: WindowInfo[] = [];
+  const lines = out.split('\n');
+  for (const line of lines) {
+    const m = line.match(/^\s+(0x[0-9a-fA-F]+)\s+"([^"]*)":\s+\([^)]*\)\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)\s+\+(-?\d+)\+(-?\d+)/);
+    if (!m) continue;
+    const [w, h, x, y] = [Number(m[3]), Number(m[4]), Number(m[7]), Number(m[8])];
+    if (w < 20 || h < 20) continue;
+    res.push({ id: m[1], title: m[2].trim(), x, y, width: w, height: h });
+  }
+  return res;
+}
+
+const EXCLUDED_WINDOW_TITLES = new Set([
+  '', 'desktop', 'cinnamon', 'cinnamon-panel', 'panel', 'muffin', 'mintpanel', 'x11 desktop',
+  'kcutscreenrecorder', 'kcut region picker',
+]);
+
+/** Drops KCut's own windows, desktop/panel windows and zero-size/off-screen windows. */
+export function filterCandidateWindows(
+  windows: WindowInfo[],
+  opts: { screenWidth?: number; screenHeight?: number; titlePattern?: RegExp } = {},
+): WindowInfo[] {
+  const own = opts.titlePattern ?? /\bkcut\b/i;
+  const sw = opts.screenWidth ?? 0;
+  const sh = opts.screenHeight ?? 0;
+  const seen = new Set<string>();
+  const out: WindowInfo[] = [];
+  for (const w of windows) {
+    const title = (w.title || '').trim();
+    const key = `${w.x},${w.y},${w.width},${w.height}`;
+    if (w.width < 20 || w.height < 20) continue;
+    if (EXCLUDED_WINDOW_TITLES.has(title.toLowerCase())) continue;
+    if (own.test(title)) continue;
+    if (sw > 0 && sh > 0 && w.x <= 0 && w.y <= 0 && w.width >= sw && w.height >= sh && !title) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...w, title });
+  }
+  return out;
+}
+
+export interface AudioSourceInfo {
+  name: string;
+  description: string;
+}
+
+/** Parses `pactl list sources` blocks into name + description. */
+export function parsePactlSources(out: string): AudioSourceInfo[] {
+  const res: AudioSourceInfo[] = [];
+  for (const block of out.split(/^Source #\d+/m).slice(1)) {
+    const name = block.match(/^\s*Name:\s*(.+)$/m)?.[1]?.trim();
+    const description = block.match(/^\s*Description:\s*(.+)$/m)?.[1]?.trim() ?? '';
+    if (name) res.push({ name, description });
+  }
+  return res;
+}
+
+export function splitAudioSources(sources: AudioSourceInfo[]): { desktop: AudioSourceInfo[]; mic: AudioSourceInfo[] } {
+  const desktop = sources.filter((s) => s.name.endsWith('.monitor'));
+  const mic = sources.filter((s) => !s.name.endsWith('.monitor'));
+  return { desktop, mic };
+}
+
+export function listPactlSources(run: (cmd: string, args: string[]) => string): AudioSourceInfo[] {
+  try {
+    return parsePactlSources(run('pactl', ['list', 'sources']));
+  } catch {
+    return [];
+  }
+}
+
+export interface SourceSelectionInput {
+  desktopAudio: boolean;
+  micAudio: boolean;
+  desktopSource?: string | null;
+  micSource?: string | null;
+}
+
+/** Resolves chosen PulseAudio device names; missing saved devices fall back to system defaults with warnings. */
+export function resolveRecorderSources(
+  input: SourceSelectionInput,
+  available: AudioSourceInfo[],
+  defaults: AudioSources,
+): { desktopSource?: string; micSource?: string; desktopAudio: boolean; micAudio: boolean; warnings: string[] } {
+  const warnings: string[] = [];
+  const known = new Map(available.map((s) => [s.name, s] as const));
+  const names = available.map((s) => s.name);
+  const canVerify = names.length > 0;
+  let desktopSource = defaults.desktop ?? undefined;
+  let micSource = defaults.mic ?? undefined;
+  if (input.desktopAudio) {
+    const chosen = input.desktopSource?.trim();
+    if (chosen) {
+      if (!canVerify || known.has(chosen)) {
+        desktopSource = chosen;
+      } else {
+        warnings.push(`Thiết bị tiếng game "${chosen}" không còn — dùng thiết bị mặc định.`);
+      }
+    }
+    if (!desktopSource) warnings.push('Không tìm thấy nguồn tiếng game (monitor) — ghi không có tiếng game.');
+  }
+  if (input.micAudio) {
+    const chosen = input.micSource?.trim();
+    if (chosen) {
+      if (!canVerify || known.has(chosen)) {
+        micSource = chosen;
+      } else {
+        warnings.push(`Thiết bị micro "${chosen}" không còn — dùng thiết bị mặc định.`);
+      }
+    }
+    if (!micSource) warnings.push('Không tìm thấy micro — ghi không có micro.');
+  }
+  if (desktopSource && micSource && micSource === desktopSource) {
+    micSource = undefined;
+  }
+  return {
+    desktopSource,
+    micSource,
+    desktopAudio: input.desktopAudio && Boolean(desktopSource),
+    micAudio: input.micAudio && Boolean(micSource),
+    warnings,
+  };
+}
+
+/** Clamps a capture rect inside the display and forces even dimensions. */
+export function clampCaptureRect(rect: CaptureRect, displayWidth: number, displayHeight: number): CaptureRect {
+  const x = Math.min(Math.max(0, Math.floor(rect.x)), Math.max(0, displayWidth - 2));
+  const y = Math.min(Math.max(0, Math.floor(rect.y)), Math.max(0, displayHeight - 2));
+  const width = evenDim(Math.min(rect.width, displayWidth - x));
+  const height = evenDim(Math.min(rect.height, displayHeight - y));
+  return { x, y, width, height };
+}
+
+export interface ResolvedCapture {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  warnings: string[];
+}
+
+/** Lists visible windows: xdotool if present, else wmctrl, else xwininfo/xprop parsing, else []. */
+export function listWindowsSystem(
+  run: (cmd: string, args: string[]) => string,
+  hasCommand: (cmd: string) => boolean,
+  screen: { width: number; height: number },
+): { windows: WindowInfo[]; source: 'xdotool' | 'wmctrl' | 'xwininfo' | 'none' } {
+  let raw: WindowInfo[] = [];
+  let source: 'xdotool' | 'wmctrl' | 'xwininfo' | 'none' = 'none';
+  try {
+    if (hasCommand('xdotool')) {
+      const ids = run('xdotool', ['search', '--onlyvisible', '--name', '']).split('\n').map((l) => l.trim()).filter(Boolean);
+      for (const id of ids) {
+        const geo = parseXdotoolGeometry(run('xdotool', ['getwindowgeometry', '--shell', id]));
+        const title = run('xdotool', ['getwindowname', id]).trim();
+        if (geo) raw.push({ id, title, ...geo });
+      }
+      if (raw.length) source = 'xdotool';
+    }
+  } catch {}
+  if (!raw.length) {
+    try {
+      const wm = run('wmctrl', ['-lGp']);
+      const parsed = parseWmctrlList(wm);
+      if (parsed.length) {
+        raw = parsed;
+        source = 'wmctrl';
+      }
+    } catch {}
+  }
+  if (!raw.length) {
+    try {
+      const tree = run('xwininfo', ['-root', '-tree']);
+      const parsed = parseXwininfoTree(tree);
+      if (parsed.length) {
+        raw = parsed;
+        source = 'xwininfo';
+      }
+    } catch {}
+  }
+  return { windows: filterCandidateWindows(raw, { screenWidth: screen.width, screenHeight: screen.height }), source };
+}
+
+export function regionPickerHtml(): string {
+  return `<!doctype html><html><head><meta charset="utf-8"/><style>
+html,body{margin:0;height:100%;width:100%;background:rgba(0,0,0,0.28);cursor:crosshair;overflow:hidden;font-family:system-ui,sans-serif;user-select:none}
+#hint{position:fixed;top:14px;left:50%;transform:translateX(-50%);background:#111827;color:#f9fafb;padding:6px 12px;border-radius:6px;font-size:13px;opacity:.92;pointer-events:none}
+#sel{position:fixed;border:2px solid #3b82f6;background:rgba(59,130,246,0.18);display:none;pointer-events:none;box-sizing:border-box}
+#size{position:fixed;background:#111827;color:#f9fafb;font-size:12px;padding:3px 7px;border-radius:4px;display:none;pointer-events:none;font-variant-numeric:tabular-nums}
+</style></head><body>
+<div id="hint">Kéo chuột để chọn vùng quay · Esc để huỷ</div>
+<div id="sel"></div><div id="size"></div>
+<script>
+const {ipcRenderer}=require('electron');
+let sx=0,sy=0,drag=false;
+const sel=document.getElementById('sel'), size=document.getElementById('size');
+function finish(rect){ ipcRenderer.send('record:region-picked', rect); }
+window.addEventListener('mousedown',function(e){ if(e.button!==0) return; drag=true; sx=e.clientX; sy=e.clientY; });
+window.addEventListener('mousemove',function(e){
+  if(!drag) return;
+  const x=Math.min(sx,e.clientX), y=Math.min(sy,e.clientY), w=Math.abs(e.clientX-sx), h=Math.abs(e.clientY-sy);
+  sel.style.display='block'; sel.style.left=x+'px'; sel.style.top=y+'px'; sel.style.width=w+'px'; sel.style.height=h+'px';
+  size.style.display='block'; size.textContent=w+' × '+h;
+  size.style.left=Math.min(e.clientX+14, window.innerWidth-90)+'px'; size.style.top=Math.min(e.clientY+14, window.innerHeight-30)+'px';
+});
+window.addEventListener('mouseup',function(e){
+  if(!drag) return; drag=false;
+  const x=Math.round(Math.min(sx,e.clientX)), y=Math.round(Math.min(sy,e.clientY));
+  const w=Math.round(Math.abs(e.clientX-sx)), h=Math.round(Math.abs(e.clientY-sy));
+  if(w>=10 && h>=10) finish({x:x,y:y,width:w,height:h}); else finish(null);
+});
+window.addEventListener('keydown',function(e){ if(e.key==='Escape') finish(null); });
+</script></body></html>`;
+}
+
+/** Pure resolution of persisted capture settings against the current display and visible windows. */
+export function resolveCaptureArea(
+  settings: RecorderSettings,
+  display: { width: number; height: number },
+  windows: WindowInfo[],
+): ResolvedCapture {
+  const warnings: string[] = [];
+  const cap = settings.capture;
+  if (cap.mode === 'region' && cap.region) {
+    const r = clampCaptureRect(cap.region, display.width, display.height);
+    return { ...r, warnings };
+  }
+  if (cap.mode === 'window') {
+    const live = cap.windowId ? windows.find((w) => w.id === cap.windowId) : undefined;
+    const rect = live
+      ? { x: live.x, y: live.y, width: live.width, height: live.height }
+      : cap.windowRect;
+    if (rect) {
+      if (!live && cap.windowTitle) {
+        warnings.push(`Không tìm thấy cửa sổ "${cap.windowTitle}" — quay theo vị trí đã lưu.`);
+      }
+      const r = clampCaptureRect(rect, display.width, display.height);
+      return { ...r, warnings };
+    }
+    warnings.push('Chưa chọn cửa sổ — quay toàn màn hình.');
+  } else if (cap.mode === 'region' && !cap.region) {
+    warnings.push('Chưa chọn vùng — quay toàn màn hình.');
+  }
+  return { x: 0, y: 0, width: evenDim(display.width), height: evenDim(display.height), warnings };
+}
+
 /** Builds the FFmpeg argument list for a recording session. */
 export function buildRecorderArgs(opts: RecorderOptions, outputPath: string): string[] {
   const w = evenDim(opts.width);
@@ -74,7 +479,7 @@ export function buildRecorderArgs(opts: RecorderOptions, outputPath: string): st
     audioInputs.push(opts.micSource);
   }
   if (opts.video) {
-    args.push('-f', 'x11grab', '-draw_mouse', '1', '-framerate', String(opts.fps), '-video_size', `${w}x${h}`, '-i', opts.display);
+    args.push('-f', 'x11grab', '-draw_mouse', '1', '-framerate', String(opts.fps), '-video_size', `${w}x${h}`, '-i', displayInput(opts.display, opts.x, opts.y));
   }
   for (const src of audioInputs) {
     args.push('-f', 'pulse', '-i', src);
@@ -271,22 +676,33 @@ export class Recorder {
       return { ok: false, outputPath: '', mkvPath: '', remuxed: false, duration: 0, sizeBytes: 0, encoder: 'h264_vaapi', warnings: [], error: 'Đang có bản ghi khác chạy.' };
     }
     const desc = defaultAudioSources(runCapture);
-    const warnings: string[] = [];
+    const available = listPactlSources(runCapture);
     const desktopOn = rawOpts.desktopAudio !== false;
     const micOn = rawOpts.micAudio !== false;
-    let desktopSource = desc.desktop ?? undefined;
-    let micSource = desc.mic ?? undefined;
-    if (desktopOn && !desktopSource) warnings.push('Không tìm thấy nguồn tiếng game (monitor) — ghi không có tiếng game.');
-    if (micOn && !micSource) warnings.push('Không tìm thấy micro — ghi không có micro.');
+    const resolved = resolveRecorderSources(
+      {
+        desktopAudio: desktopOn,
+        micAudio: micOn,
+        desktopSource: (rawOpts as any).desktopSource ?? null,
+        micSource: (rawOpts as any).micSource ?? null,
+      },
+      available,
+      desc,
+    );
+    const warnings: string[] = resolved.warnings.slice();
+    const desktopSource = resolved.desktopSource;
+    const micSource = resolved.micSource;
     const opts: RecorderOptions = {
       display: rawOpts.display || this.deps.display,
+      x: Math.max(0, Math.floor(Number(rawOpts.x) || 0)),
+      y: Math.max(0, Math.floor(Number(rawOpts.y) || 0)),
       width: evenDim(Number(rawOpts.width) || 1920),
       height: evenDim(Number(rawOpts.height) || 1080),
       fps: rawOpts.fps === 30 ? 30 : 60,
       bitrateMbps: rawOpts.bitrateMbps === 8 || rawOpts.bitrateMbps === 20 ? rawOpts.bitrateMbps : 12,
       video: true,
-      desktopAudio: desktopOn && Boolean(desktopSource),
-      micAudio: micOn && Boolean(micSource),
+      desktopAudio: resolved.desktopAudio,
+      micAudio: resolved.micAudio,
       desktopSource,
       micSource,
       encoder: 'h264_vaapi',

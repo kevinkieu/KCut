@@ -1,5 +1,31 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildRecorderArgs, evenDim, looksLikeVaapiFailure, parseDroppedFrames, parseElapsed, type RecorderOptions } from '../../electron/recorder';
+import {
+  buildRecorderArgs,
+  clampCaptureRect,
+  displayInput,
+  evenDim,
+  filterCandidateWindows,
+  looksLikeVaapiFailure,
+  mergeRecorderSettings,
+  normalizeRecorderSettings,
+  parseDroppedFrames,
+  parseElapsed,
+  parsePactlSources,
+  parseWmctrlList,
+  parseXdotoolGeometry,
+  parseXwininfoTree,
+  readRecorderSettings,
+  recorderSettingsPath,
+  resolveCaptureArea,
+  resolveRecorderSources,
+  splitAudioSources,
+  writeRecorderSettings,
+  type RecorderOptions,
+  type WindowInfo,
+} from '../../electron/recorder';
 
 const base: RecorderOptions = {
   display: ':0',
@@ -69,5 +95,200 @@ describe('recorder parsing helpers', () => {
   it('detects vaapi init failures', () => {
     expect(looksLikeVaapiFailure('[AVHWDeviceContext] Failed to initialise VAAPI connection')).toBe(true);
     expect(looksLikeVaapiFailure('x11grab: cannot open display')).toBe(false);
+  });
+});
+
+describe('recorder region and window geometry', () => {
+  it('appends x11grab offset :0.0+x,y for region recordings, even dimensions', () => {
+    expect(displayInput(':0', 0, 0)).toBe(':0');
+    expect(displayInput(':0', 100, 50)).toBe(':0.0+100,50');
+    const s = buildRecorderArgs({ ...base, x: 100, y: 50, width: 801, height: 601 }, '/tmp/r.mkv').join(' ');
+    expect(s).toContain('-video_size 800x600 -i :0.0+100,50');
+    expect(s).toContain('-framerate 60');
+  });
+
+  it('builds window geometry args from resolved window rect', () => {
+    const s = buildRecorderArgs({ ...base, x: 144, y: 134, width: 1748, height: 948 }, '/tmp/w.mkv').join(' ');
+    expect(s).toContain('-video_size 1748x948 -i :0.0+144,134');
+  });
+
+  it('clamps capture rect to display and forces even dimensions', () => {
+    expect(clampCaptureRect({ x: -5, y: 10, width: 400, height: 301 }, 1920, 1080)).toEqual({ x: 0, y: 10, width: 400, height: 300 });
+    expect(clampCaptureRect({ x: 1900, y: 1070, width: 200, height: 100 }, 1920, 1080)).toEqual({ x: 1900, y: 1070, width: 20, height: 10 });
+  });
+
+  it('parses wmctrl/xdotool/xwininfo listings and filters KCut/desktop/panel windows', () => {
+    const wm = [
+      '0x03000003  0 1234  0    0    1920 1040 kevin-desktop Desktop',
+      '0x03600004  0 1337  0    0    1920 1040 kevin-desktop Zalo',
+      '0x0360004d  0 1337  144  134  1749 949  kevin-desktop Muse',
+      '0x05000001  0 4242  10   10   800  600  kevin-desktop KCut',
+      '0x05000002  0 4242  300  200  300  120  kevin-desktop xclock',
+    ].join('\n');
+    const parsed = parseWmctrlList(wm);
+    expect(parsed).toHaveLength(5);
+    expect(parsed[2]).toMatchObject({ id: '0x0360004d', x: 144, y: 134, width: 1749, height: 949, title: 'Muse' });
+    const filtered = filterCandidateWindows(parsed, { screenWidth: 1920, screenHeight: 1080 });
+    expect(filtered.map((w) => w.title)).toEqual(['Zalo', 'Muse', 'xclock']);
+
+    const geo = parseXdotoolGeometry('WINDOW=123\nX=44\nY=55\nWIDTH=640\nHEIGHT=480\nSCREEN=0\n');
+    expect(geo).toEqual({ x: 44, y: 55, width: 640, height: 480 });
+
+    const tree = [
+      'xwininfo: Window id: 0x3d1 (the root window) (has no name)',
+      '     0x400003 "Desktop": ("cinnamon" "Cinnamon")  1920x1040+0+0  +0+0',
+      '     0x600004 "Muse": ("muse" "Muse")  1749x949+144+134  +144+134',
+    ].join('\n');
+    const treeParsed = parseXwininfoTree(tree);
+    expect(treeParsed.find((w) => w.title === 'Muse')).toMatchObject({ x: 144, y: 134, width: 1749, height: 949 });
+  });
+
+  it('resolves capture area for full/region/window with fixed window geometry fallback', () => {
+    const disp = { width: 1920, height: 1080 };
+    const win: WindowInfo = { id: '0x1', title: 'Muse', x: 144, y: 134, width: 1749, height: 949 };
+    const full = resolveCaptureArea(normalizeRecorderSettings({}), disp, [win]);
+    expect(full).toMatchObject({ x: 0, y: 0, width: 1920, height: 1080 });
+    const region = resolveCaptureArea(
+      normalizeRecorderSettings({ capture: { mode: 'region', region: { x: 100, y: 50, width: 801, height: 601 } } }),
+      disp,
+      [win],
+    );
+    expect(region).toMatchObject({ x: 100, y: 50, width: 800, height: 600 });
+    const winArea = resolveCaptureArea(
+      normalizeRecorderSettings({ capture: { mode: 'window', windowId: '0x1', windowTitle: 'Muse', windowRect: { x: 1, y: 1, width: 10, height: 10 } } }),
+      disp,
+      [win],
+    );
+    expect(winArea).toMatchObject({ x: 144, y: 134, width: 1748, height: 946 });
+    // Window closed mid-way: uses saved rect and warns in Vietnamese.
+    const stale = resolveCaptureArea(
+      normalizeRecorderSettings({ capture: { mode: 'window', windowId: '0x1', windowTitle: 'Muse', windowRect: { x: 10, y: 20, width: 640, height: 480 } } }),
+      disp,
+      [],
+    );
+    expect(stale).toMatchObject({ x: 10, y: 20, width: 640, height: 480 });
+    expect(stale.warnings[0]).toContain('Không tìm thấy cửa sổ');
+  });
+});
+
+describe('recorder audio devices', () => {
+  const pactl = [
+    'Source #64',
+    '\tState: SUSPENDED',
+    '\tName: alsa_output.pci.analog-stereo.monitor',
+    '\tDescription: Monitor of Built-in Audio Analog Stereo',
+    '\tMonitor of Sink: alsa_output.pci.analog-stereo',
+    'Source #65',
+    '\tState: SUSPENDED',
+    '\tName: alsa_input.pci.analog-stereo',
+    '\tDescription: Built-in Audio Analog Stereo',
+    'Source #70',
+    '\tState: SUSPENDED',
+    '\tName: bluez_input.headset',
+    '\tDescription: Headset Microphone',
+  ].join('\n');
+
+  it('parses pactl sources and splits monitor vs mic', () => {
+    const parsed = parsePactlSources(pactl);
+    expect(parsed).toHaveLength(3);
+    expect(parsed[0]).toEqual({ name: 'alsa_output.pci.analog-stereo.monitor', description: 'Monitor of Built-in Audio Analog Stereo' });
+    const split = splitAudioSources(parsed);
+    expect(split.desktop.map((s) => s.name)).toEqual(['alsa_output.pci.analog-stereo.monitor']);
+    expect(split.mic.map((s) => s.name)).toEqual(['alsa_input.pci.analog-stereo', 'bluez_input.headset']);
+  });
+
+  it('uses chosen devices in args and falls back to default with Vietnamese warnings when missing', () => {
+    const avail = parsePactlSources(pactl);
+    const defaults = { desktop: 'alsa_output.pci.analog-stereo.monitor', mic: 'alsa_input.pci.analog-stereo' };
+    const chosen = resolveRecorderSources(
+      { desktopAudio: true, micAudio: true, desktopSource: 'alsa_output.pci.analog-stereo.monitor', micSource: 'bluez_input.headset' },
+      avail,
+      defaults,
+    );
+    expect(chosen).toMatchObject({ desktopSource: 'alsa_output.pci.analog-stereo.monitor', micSource: 'bluez_input.headset', desktopAudio: true, micAudio: true });
+    expect(chosen.warnings).toEqual([]);
+    const s = buildRecorderArgs({ ...base, desktopSource: chosen.desktopSource, micSource: chosen.micSource }, '/tmp/dev.mkv').join(' ');
+    expect(s).toContain('-f pulse -i alsa_output.pci.analog-stereo.monitor');
+    expect(s).toContain('-f pulse -i bluez_input.headset');
+
+    const missing = resolveRecorderSources(
+      { desktopAudio: true, micAudio: true, desktopSource: 'gone.monitor', micSource: 'gone-mic' },
+      avail,
+      defaults,
+    );
+    expect(missing).toMatchObject({ desktopSource: defaults.desktop, micSource: defaults.mic, desktopAudio: true, micAudio: true });
+    expect(missing.warnings).toHaveLength(2);
+    expect(missing.warnings[0]).toContain('không còn — dùng thiết bị mặc định');
+    expect(missing.warnings[1]).toContain('không còn — dùng thiết bị mặc định');
+
+    const off = resolveRecorderSources({ desktopAudio: false, micAudio: false }, avail, defaults);
+    expect(off).toMatchObject({ desktopAudio: false, micAudio: false });
+    expect(off.warnings).toEqual([]);
+  });
+});
+
+describe('recorder shared settings persistence', () => {
+  it('has first-run defaults 60fps, 12 Mb/s, both audio, full screen, system devices', () => {
+    const s = normalizeRecorderSettings(null);
+    expect(s).toMatchObject({
+      fps: 60,
+      bitrateMbps: 12,
+      desktopAudio: true,
+      micAudio: true,
+      desktopSource: null,
+      micSource: null,
+    });
+    expect(s.capture).toEqual({ mode: 'full', region: null, windowId: null, windowTitle: null, windowRect: null });
+  });
+
+  it('round-trips full settings through JSON file with persistence shape', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'kcut-rec-'));
+    try {
+      const file = recorderSettingsPath(dir);
+      expect(file.endsWith('recorder-settings.json')).toBe(true);
+      const saved = writeRecorderSettings(file, {
+        fps: 30,
+        bitrateMbps: 8,
+        desktopAudio: false,
+        micAudio: true,
+        desktopSource: 'monitor-a',
+        micSource: 'mic-b',
+        capture: {
+          mode: 'region',
+          region: { x: 101, y: 55, width: 801, height: 601 },
+          windowId: null,
+          windowTitle: null,
+          windowRect: null,
+        },
+      });
+      expect(saved.capture.region).toEqual({ x: 101, y: 55, width: 800, height: 600 });
+      const back = readRecorderSettings(file);
+      expect(back).toEqual(saved);
+      expect(back).toMatchObject({ fps: 30, bitrateMbps: 8, desktopAudio: false, micAudio: true, desktopSource: 'monitor-a', micSource: 'mic-b' });
+      expect(back.capture.mode).toBe('region');
+
+      const patched = mergeRecorderSettings(back, { bitrateMbps: 20, capture: { mode: 'window', windowId: '0x9', windowTitle: 'Muse', windowRect: { x: 20, y: 30, width: 640, height: 480 } } });
+      expect(patched).toMatchObject({ fps: 30, bitrateMbps: 20, desktopAudio: false, desktopSource: 'monitor-a' });
+      expect(patched.capture.mode).toBe('window');
+      expect(patched.capture.windowId).toBe('0x9');
+      expect(patched.capture.region).toEqual(saved.capture.region);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to defaults on corrupt file or invalid values', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'kcut-rec-'));
+    try {
+      const file = recorderSettingsPath(dir);
+      const defaults = readRecorderSettings(file);
+      expect(defaults.fps).toBe(60);
+      writeRecorderSettings(file, { ...defaults });
+      expect(readRecorderSettings(file)).toEqual(defaults);
+      // region mode without rect degrades to full screen
+      expect(normalizeRecorderSettings({ capture: { mode: 'region', region: null } }).capture.mode).toBe('full');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

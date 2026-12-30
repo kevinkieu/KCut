@@ -2,7 +2,15 @@
   import { onDestroy, onMount } from 'svelte';
   import type { Editor } from '../lib/editor.svelte';
   import { formatTime } from '../lib/format';
-  import type { RecorderOptions, RecorderProgress, RecorderResult } from '../global';
+  import type {
+    AudioSourceInfo,
+    CaptureRect,
+    RecorderOptions,
+    RecorderProgress,
+    RecorderResult,
+    RecorderSettings,
+    WindowInfo,
+  } from '../global';
 
   let { editor }: { editor: Editor } = $props();
 
@@ -10,6 +18,19 @@
   let bitrate = $state<8 | 12 | 20>(12);
   let desktopAudio = $state(true);
   let micAudio = $state(true);
+  let desktopSource = $state("");
+  let micSource = $state("");
+
+  let captureMode = $state<'full' | 'region' | 'window'>('full');
+  let prevMode = $state<'full' | 'region' | 'window'>('full');
+  let region = $state<CaptureRect | null>(null);
+  let winId = $state("");
+  let winTitle = $state("");
+  let winRect = $state<CaptureRect | null>(null);
+  let sources = $state<{ desktop: AudioSourceInfo[]; mic: AudioSourceInfo[] }>({ desktop: [], mic: [] });
+  let windows = $state<WindowInfo[]>([]);
+  let winSource = $state("");
+  let picking = $state(false);
 
   let recording = $state(false);
   let starting = $state(false);
@@ -51,7 +72,172 @@
       if (st.status) applyProgress(st.status);
       recording = st.recording;
     } catch {}
+    await loadSettings();
+    void loadSources();
+    if (captureMode === 'window') void loadWindows();
   });
+
+  function evenDimLocal(v: number): number {
+    const n = Math.max(2, Math.floor(v));
+    return n % 2 === 0 ? n : n - 1;
+  }
+
+  async function loadSettings() {
+    try {
+      const s: RecorderSettings = await window.kcut.recordGetSettings();
+      fps = s.fps === 30 ? 30 : 60;
+      bitrate = s.bitrateMbps === 8 || s.bitrateMbps === 20 ? s.bitrateMbps : 12;
+      desktopAudio = s.desktopAudio !== false;
+      micAudio = s.micAudio !== false;
+      desktopSource = s.desktopSource || "";
+      micSource = s.micSource || "";
+      captureMode = s.capture?.mode || 'full';
+      prevMode = captureMode;
+      region = s.capture?.region ? { ...s.capture.region } : null;
+      winId = s.capture?.windowId || "";
+      winTitle = s.capture?.windowTitle || "";
+      winRect = s.capture?.windowRect ? { ...s.capture.windowRect } : null;
+    } catch {}
+  }
+
+  async function loadSources() {
+    try {
+      sources = await window.kcut.recordListSources();
+    } catch {
+      sources = { desktop: [], mic: [] };
+    }
+  }
+
+  async function loadWindows() {
+    try {
+      const r = await window.kcut.recordListWindows();
+      windows = r.windows || [];
+      winSource = r.source || 'none';
+    } catch {
+      windows = [];
+      winSource = 'none';
+    }
+  }
+
+  async function savePatch(patch: Partial<RecorderSettings>) {
+    try {
+      await window.kcut.recordSetSettings(patch);
+    } catch {}
+  }
+
+  async function persistCapture() {
+    await savePatch({
+      capture: {
+        mode: captureMode,
+        region,
+        windowId: winId || null,
+        windowTitle: winTitle || null,
+        windowRect: winRect,
+      },
+    });
+  }
+
+  async function saveBasic() {
+    await savePatch({ fps, bitrateMbps: bitrate, desktopAudio, micAudio });
+  }
+
+  async function saveAudioDevices() {
+    await savePatch({ desktopSource: desktopSource || null, micSource: micSource || null });
+  }
+
+  async function chooseRegion(fromMode = false) {
+    if (recording || picking) return;
+    const prev = prevMode;
+    picking = true;
+    try {
+      const rect = await window.kcut.recordPickRegion();
+      if (rect) {
+        region = {
+          x: Math.max(0, Math.floor(rect.x)),
+          y: Math.max(0, Math.floor(rect.y)),
+          width: evenDimLocal(rect.width),
+          height: evenDimLocal(rect.height),
+        };
+        captureMode = 'region';
+        prevMode = 'region';
+        await persistCapture();
+      } else if (fromMode) {
+        captureMode = prev;
+      }
+    } catch {
+      if (fromMode) captureMode = prev;
+    } finally {
+      picking = false;
+    }
+  }
+
+  async function onModeChange() {
+    if (recording) {
+      captureMode = prevMode;
+      return;
+    }
+    const chosen = captureMode;
+    if (chosen === 'region') {
+      await chooseRegion(true);
+      return;
+    }
+    if (chosen === 'window') {
+      await loadWindows();
+      if (windows.length) {
+        const match = windows.find((w) => w.id === winId);
+        if (!match) selectWindow(windows[0].id);
+        else {
+          winTitle = match.title;
+          winRect = { x: match.x, y: match.y, width: match.width, height: match.height };
+        }
+        prevMode = 'window';
+        await persistCapture();
+      } else {
+        captureMode = prevMode;
+        windows = [];
+      }
+      return;
+    }
+    prevMode = 'full';
+    await persistCapture();
+  }
+
+  function selectWindow(id: string) {
+    winId = id;
+    const w = windows.find((x) => x.id === id);
+    if (w) {
+      winTitle = w.title;
+      winRect = { x: w.x, y: w.y, width: w.width, height: w.height };
+    }
+    prevMode = 'window';
+    void persistCapture();
+  }
+
+  function onWindowPick() {
+    selectWindow(winId);
+  }
+
+  function captureSummary(): string {
+    if (captureMode === 'region' && region) {
+      return `Vùng ${region.width}×${region.height} tại (${region.x}, ${region.y})`;
+    }
+    if (captureMode === 'window') {
+      if (winTitle || winId) {
+        const size = winRect ? ` · ${winRect.width}×${winRect.height}` : '';
+        return `Cửa sổ: ${winTitle || winId}${size}`;
+      }
+      return 'Cửa sổ (chưa chọn)';
+    }
+    return 'Toàn màn hình';
+  }
+
+  function sourceLabel(s: AudioSourceInfo): string {
+    return s.description ? `${s.description} (${s.name})` : s.name;
+  }
+
+  function missingSavedDevice(saved: string, list: AudioSourceInfo[]): boolean {
+    return Boolean(saved) && !list.some((s) => s.name === saved);
+  }
 
   onDestroy(() => {
     if (unsubProgress) unsubProgress();
@@ -84,7 +270,14 @@
     dropped = null;
     last = null;
     try {
-      const opts: RecorderOptions = { fps, bitrateMbps: bitrate, desktopAudio, micAudio };
+      const opts: RecorderOptions = {
+        fps,
+        bitrateMbps: bitrate,
+        desktopAudio,
+        micAudio,
+        desktopSource: desktopSource || null,
+        micSource: micSource || null,
+      };
       const res = await window.kcut.recordStart(opts);
       if (res.ok) {
         recording = true;
@@ -152,14 +345,14 @@
   <div class="grid2">
     <div class="field">
       <label for="rec-fps">Khung hình/giây</label>
-      <select id="rec-fps" bind:value={fps} disabled={recording}>
+      <select id="rec-fps" bind:value={fps} onchange={saveBasic} disabled={recording}>
         <option value={30}>30 fps</option>
         <option value={60}>60 fps</option>
       </select>
     </div>
     <div class="field">
       <label for="rec-rate">Chất lượng</label>
-      <select id="rec-rate" bind:value={bitrate} disabled={recording}>
+      <select id="rec-rate" bind:value={bitrate} onchange={saveBasic} disabled={recording}>
         <option value={8}>8 Mb/giây</option>
         <option value={12}>12 Mb/giây</option>
         <option value={20}>20 Mb/giây</option>
@@ -167,9 +360,64 @@
     </div>
   </div>
 
+  <div class="field">
+    <label for="rec-area">Vùng quay</label>
+    <select id="rec-area" bind:value={captureMode} onchange={onModeChange} disabled={recording || picking}>
+      <option value="full">Toàn màn hình</option>
+      <option value="region">Chọn vùng…</option>
+      <option value="window">Cửa sổ…</option>
+    </select>
+    <div class="choice-summary" id="rec-area-summary">
+      {picking ? 'Đang chọn vùng trên màn hình…' : captureSummary()}
+    </div>
+    {#if captureMode === 'region'}
+      <button type="button" class="mini-btn" id="rec-repick" onclick={() => chooseRegion(false)} disabled={recording || picking}>
+        {picking ? 'Đang chọn…' : 'Chọn lại vùng'}
+      </button>
+    {/if}
+    {#if captureMode === 'window'}
+      <select id="rec-window" value={winId} onchange={(e) => { winId = (e.currentTarget as HTMLSelectElement).value; onWindowPick(); }} disabled={recording}>
+        {#if !windows.length}
+          <option value="">Không có cửa sổ khả dụng</option>
+        {/if}
+        {#each windows as w (w.id)}
+          <option value={w.id}>{w.title || w.id} · {w.width}×{w.height}</option>
+        {/each}
+      </select>
+      {#if winSource === 'none' && !windows.length}
+        <div class="choice-summary">Không liệt kê được cửa sổ (thiếu xdotool/wmctrl/xwininfo).</div>
+      {/if}
+    {/if}
+  </div>
+
   <div class="checks">
-    <label><input type="checkbox" bind:checked={desktopAudio} disabled={recording} /> Tiếng game</label>
-    <label><input type="checkbox" bind:checked={micAudio} disabled={recording} /> Micro</label>
+    <label><input type="checkbox" bind:checked={desktopAudio} onchange={saveBasic} disabled={recording} /> Tiếng game</label>
+    <label><input type="checkbox" bind:checked={micAudio} onchange={saveBasic} disabled={recording} /> Micro</label>
+  </div>
+
+  <div class="field">
+    <label for="rec-game-dev">Thiết bị tiếng game</label>
+    <select id="rec-game-dev" bind:value={desktopSource} onchange={saveAudioDevices} disabled={recording}>
+      <option value="">Mặc định hệ thống</option>
+      {#if missingSavedDevice(desktopSource, sources.desktop)}
+        <option value={desktopSource}>{desktopSource} (không có sẵn)</option>
+      {/if}
+      {#each sources.desktop as s (s.name)}
+        <option value={s.name}>{sourceLabel(s)}</option>
+      {/each}
+    </select>
+  </div>
+  <div class="field">
+    <label for="rec-mic-dev">Micro</label>
+    <select id="rec-mic-dev" bind:value={micSource} onchange={saveAudioDevices} disabled={recording}>
+      <option value="">Mặc định hệ thống</option>
+      {#if missingSavedDevice(micSource, sources.mic)}
+        <option value={micSource}>{micSource} (không có sẵn)</option>
+      {/if}
+      {#each sources.mic as s (s.name)}
+        <option value={s.name}>{sourceLabel(s)}</option>
+      {/each}
+    </select>
   </div>
 
   {#if recording}
@@ -296,6 +544,25 @@
     font-size: 11px;
     color: #9fb2c8;
     margin-bottom: 8px;
+  }
+  .choice-summary {
+    font-size: 10px;
+    color: #9fb2c8;
+    margin-top: 2px;
+    line-height: 1.3;
+    word-break: break-word;
+  }
+  .mini-btn {
+    margin-top: 4px;
+    align-self: flex-start;
+    font-size: 10px;
+    padding: 3px 8px;
+    background: #17212d;
+    border-color: #2a3542;
+    color: #cfe0f5;
+  }
+  .mini-btn:hover:not(:disabled) {
+    background: #1f2d3c;
   }
   .checks label {
     display: inline-flex;
