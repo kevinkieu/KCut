@@ -1,7 +1,8 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, screen, globalShortcut } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, screen, globalShortcut, type IpcMainInvokeEvent } from 'electron';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -38,6 +39,20 @@ import {
   type ExportEncoder,
   type ExportPreset,
 } from './exportGraph';
+import {
+  WHISPER_FALLBACK_MODEL_NAME,
+  WHISPER_FALLBACK_MODEL_URL,
+  WHISPER_MODEL_NAME,
+  WHISPER_MODEL_URL,
+  buildWhisperArgs,
+  buildWhisperExtractArgs,
+  parseWhisperProgress,
+  resolveWhisperBinary,
+  resolveWhisperModel,
+  systemModelsDir,
+  tailLines,
+  userModelsDir,
+} from './whisper';
 
 const isDev = process.env.KCUT_DEV === '1';
 const LOCAL_BIN_DIR = path.join(os.homedir(), '.local', 'bin');
@@ -356,6 +371,221 @@ interface ActiveExport {
 
 const activeExports = new Map<string, ActiveExport>();
 
+// ---------------------------------------------------------------------------
+// Automatic Vietnamese subtitles (whisper.cpp, local)
+// ---------------------------------------------------------------------------
+
+interface ActiveTranscribe {
+  proc: ChildProcess | null;
+  cancelled: boolean;
+  phase: 'extract' | 'transcribe';
+}
+
+interface ActiveModelDownload {
+  controller: AbortController;
+  cancelled: boolean;
+  tmpPath: string;
+}
+
+const activeTranscribes = new Map<string, ActiveTranscribe>();
+let activeModelDownload: ActiveModelDownload | null = null;
+
+function whisperStatusPayload() {
+  const userDataDir = app.getPath('userData');
+  const homeDir = os.homedir();
+  const binary = resolveWhisperBinary();
+  const model = resolveWhisperModel({ userDataDir, homeDir });
+  const modelDir = userModelsDir(userDataDir);
+  const systemDir = systemModelsDir(homeDir);
+  const testHookPath = String(process.env.KCUT_TEST_WHISPER_SRT || '').trim();
+  const testHook = Boolean(testHookPath && existsSync(testHookPath));
+  const needsBinary = !binary.path;
+  const needsModel = !model.path;
+  let message = '';
+  if (!testHook) {
+    if (needsBinary && needsModel) {
+      message =
+        `Chưa có whisper.cpp và mô hình nhận dạng giọng nói. ` +
+        `Cài đặt: đặt tệp whisper-cli tại ~/.local/bin/whisper-cli (hoặc đặt biến KCUT_WHISPER), ` +
+        `sau đó bấm “Tải mô hình” để tải ${WHISPER_MODEL_NAME} vào ${modelDir} ` +
+        `(hoặc chép sẵn tệp ggml-*.bin vào ${modelDir} / ${systemDir}).`;
+    } else if (needsBinary) {
+      message =
+        `Chưa có whisper.cpp. Đặt tệp whisper-cli tại ~/.local/bin/whisper-cli ` +
+        `(hoặc đặt biến KCUT_WHISPER trỏ tới tệp thực thi).`;
+    } else if (needsModel) {
+      message =
+        `Chưa có mô hình nhận dạng giọng nói. Bấm “Tải mô hình” để tải ${WHISPER_MODEL_NAME} vào ${modelDir} ` +
+        `(hoặc chép sẵn tệp ggml-*.bin vào ${modelDir} / ${systemDir}).`;
+    }
+  }
+  return {
+    ok: testHook || (!needsBinary && !needsModel),
+    testHook,
+    binary: binary.path,
+    model: model.path,
+    modelName: model.path ? path.basename(model.path) : null,
+    modelDir,
+    systemModelDir: systemDir,
+    modelDownloadName: WHISPER_MODEL_NAME,
+    modelUrl: WHISPER_MODEL_URL,
+    needsBinary: testHook ? false : needsBinary,
+    needsModel: testHook ? false : needsModel,
+    message,
+  };
+}
+
+/** Runs a child process while registering it on `entry` so cancel can kill it. */
+function runTrackedProcess(
+  entry: ActiveTranscribe,
+  bin: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  onLine?: (line: string) => void,
+): Promise<{ code: number | null; stderr: string; error?: string }> {
+  return new Promise((resolve) => {
+    let proc: ChildProcess;
+    try {
+      proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
+    } catch (err) {
+      resolve({ code: -1, stderr: '', error: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+    entry.proc = proc;
+    let stderr = '';
+    let finished = false;
+    const finish = (r: { code: number | null; stderr: string; error?: string }) => {
+      if (finished) return;
+      finished = true;
+      entry.proc = null;
+      resolve(r);
+    };
+    const handleChunk = (chunk: Buffer | string, collectStderr: boolean) => {
+      const text = chunk.toString();
+      if (collectStderr) stderr = (stderr + text).slice(-16000);
+      if (!onLine) return;
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) onLine(line);
+      }
+    };
+    proc.stdout?.on('data', (d) => handleChunk(d, false));
+    proc.stderr?.on('data', (d) => handleChunk(d, true));
+    proc.on('error', (err) => finish({ code: -1, stderr, error: err.message }));
+    proc.on('close', (code) => finish({ code, stderr }));
+  });
+}
+
+async function downloadModelFile(
+  event: IpcMainInvokeEvent,
+  url: string,
+  destPath: string,
+  modelName: string,
+): Promise<{ ok: boolean; path?: string; cancelled?: boolean; error?: string; httpStatus?: number }> {
+  const controller = new AbortController();
+  const tmpPath = `${destPath}.part-${process.pid}-${Date.now()}`;
+  const entry: ActiveModelDownload = { controller, cancelled: false, tmpPath };
+  activeModelDownload = entry;
+  try {
+    const res = await fetch(url, { redirect: 'follow', signal: controller.signal });
+    if (!res.ok) {
+      return { ok: false, httpStatus: res.status, error: `Tải mô hình thất bại (HTTP ${res.status})` };
+    }
+    const totalBytes = Number(res.headers.get('content-length') || 0);
+    const reader = res.body?.getReader();
+    if (!reader) {
+      return { ok: false, error: 'Máy chủ không trả về dữ liệu mô hình' };
+    }
+    mkdirSync(path.dirname(destPath), { recursive: true });
+    const writer = createWriteStream(tmpPath);
+    let writerError: Error | null = null;
+    writer.on('error', (err) => { writerError = err; });
+    let receivedBytes = 0;
+    let lastSent = -1;
+    const send = (status: 'downloading' | 'done' | 'cancelled' | 'error', message?: string) => {
+      const percent = status === 'done' ? 100 : totalBytes > 0 ? Math.min(100, (receivedBytes / totalBytes) * 100) : 0;
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('subtitles:modelProgress', {
+          percent,
+          receivedBytes,
+          totalBytes,
+          modelName,
+          status,
+          message,
+        });
+      }
+    };
+    send('downloading');
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        receivedBytes += value.byteLength;
+        if (!writer.write(Buffer.from(value))) {
+          await new Promise<void>((resolve, reject) => {
+            writer.once('drain', () => resolve());
+            writer.once('error', reject);
+            controller.signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+        }
+        if (writerError) throw writerError;
+        if (entry.cancelled) {
+          try { await reader.cancel(); } catch {}
+          break;
+        }
+        const pct = totalBytes > 0 ? Math.floor((receivedBytes / totalBytes) * 100) : 0;
+        if (pct !== lastSent) {
+          lastSent = pct;
+          send('downloading');
+        }
+      }
+    } catch (err) {
+      writer.destroy();
+      removeFileQuietly(tmpPath);
+      if (entry.cancelled || (err instanceof Error && err.name === 'AbortError')) {
+        send('cancelled', 'Đã hủy tải mô hình.');
+        return { ok: false, cancelled: true, error: 'Đã hủy tải mô hình.' };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      send('error', msg);
+      return { ok: false, error: `Tải mô hình thất bại: ${msg}` };
+    }
+    if (entry.cancelled) {
+      writer.destroy();
+      removeFileQuietly(tmpPath);
+      send('cancelled', 'Đã hủy tải mô hình.');
+      return { ok: false, cancelled: true, error: 'Đã hủy tải mô hình.' };
+    }
+    await new Promise<void>((resolve, reject) => {
+      writer.end(() => resolve());
+      writer.once('error', reject);
+    });
+    if (writerError) throw writerError;
+    renameSync(tmpPath, destPath);
+    send('done');
+    return { ok: true, path: destPath };
+  } catch (err) {
+    removeFileQuietly(tmpPath);
+    if (entry.cancelled || (err instanceof Error && err.name === 'AbortError')) {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('subtitles:modelProgress', {
+          percent: 0,
+          receivedBytes: 0,
+          totalBytes: 0,
+          modelName,
+          status: 'cancelled',
+          message: 'Đã hủy tải mô hình.',
+        });
+      }
+      return { ok: false, cancelled: true, error: 'Đã hủy tải mô hình.' };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `Tải mô hình thất bại: ${msg}` };
+  } finally {
+    if (activeModelDownload === entry) activeModelDownload = null;
+  }
+}
+
 function parseProject(raw: unknown): Project {
   return deserializeProject(raw);
 }
@@ -523,6 +753,239 @@ ipcMain.handle('subtitles:openDialog', async () => {
   const filePath = res.filePaths[0];
   try {
     return { path: filePath, name: path.basename(filePath), content: readFileSync(filePath, 'utf8') };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('subtitles:whisperStatus', async () => whisperStatusPayload());
+
+ipcMain.handle('subtitles:modelDownload', async (event) => {
+  if (activeModelDownload) {
+    return { ok: false, error: 'Đang tải mô hình khác.' };
+  }
+  const userDataDir = app.getPath('userData');
+  const dir = userModelsDir(userDataDir);
+  const primary = await downloadModelFile(
+    event,
+    WHISPER_MODEL_URL,
+    path.join(dir, WHISPER_MODEL_NAME),
+    WHISPER_MODEL_NAME,
+  );
+  if (primary.ok || primary.cancelled) {
+    return { ...primary, fallback: false };
+  }
+  if (primary.httpStatus === 404 || primary.httpStatus === 410) {
+    const fallback = await downloadModelFile(
+      event,
+      WHISPER_FALLBACK_MODEL_URL,
+      path.join(dir, WHISPER_FALLBACK_MODEL_NAME),
+      WHISPER_FALLBACK_MODEL_NAME,
+    );
+    return { ...fallback, fallback: true };
+  }
+  return { ...primary, fallback: false };
+});
+
+ipcMain.handle('subtitles:modelDownloadCancel', async () => {
+  if (!activeModelDownload) return { cancelled: false };
+  activeModelDownload.cancelled = true;
+  try {
+    activeModelDownload.controller.abort();
+  } catch {}
+  return { cancelled: true };
+});
+
+ipcMain.handle('subtitles:transcribe', async (event, req: any) => {
+  const id = typeof req?.id === 'string' && req.id ? req.id : `sub-${Date.now()}`;
+  const mediaPath = typeof req?.mediaPath === 'string' ? req.mediaPath : '';
+  const sourceIn = Number(req?.sourceIn);
+  const duration = Number(req?.duration);
+  const audioStream = Number(req?.audioStream) || 0;
+  if (!mediaPath) {
+    return { ok: false, error: 'Chưa chọn clip media có âm thanh để nhận dạng.' };
+  }
+  if (!Number.isFinite(duration) || duration <= 0) {
+    return { ok: false, error: 'Thời lượng clip không hợp lệ để nhận dạng phụ đề.' };
+  }
+  const safeIn = Number.isFinite(sourceIn) ? Math.max(0, sourceIn) : 0;
+
+  // Test hook: bypass ffmpeg + whisper and feed a canned SRT through the same
+  // renderer insertion path.
+  const testSrt = String(process.env.KCUT_TEST_WHISPER_SRT || '').trim();
+  if (testSrt && existsSync(testSrt)) {
+    try {
+      const content = readFileSync(testSrt, 'utf8');
+      return { ok: true, srt: content, engine: 'test-hook', durationSeconds: duration };
+    } catch (err) {
+      return { ok: false, error: `Không đọc được tệp SRT thử nghiệm: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  if (!existsSync(mediaPath)) {
+    return { ok: false, error: `Không tìm thấy tệp media: ${mediaPath}` };
+  }
+
+  const status = whisperStatusPayload();
+  if (!status.ok || !status.binary || !status.model) {
+    return {
+      ok: false,
+      error: status.message || 'Thiếu whisper.cpp hoặc mô hình nhận dạng.',
+      needsBinary: status.needsBinary,
+      needsModel: status.needsModel,
+    };
+  }
+  if (activeTranscribes.size > 0) {
+    return { ok: false, error: 'Đang có tiến trình nhận dạng phụ đề khác.' };
+  }
+
+  const safeId = id.replace(/[^\w-]/g, '_');
+  const stamp = `${process.pid}-${Date.now()}`;
+  const wavPath = path.join(os.tmpdir(), `kcut-whisper-${safeId}-${stamp}.wav`);
+  const outputBase = path.join(os.tmpdir(), `kcut-whisper-${safeId}-${stamp}`);
+  const srtPath = `${outputBase}.srt`;
+  const entry: ActiveTranscribe = { proc: null, cancelled: false, phase: 'extract' };
+  activeTranscribes.set(id, entry);
+
+  const sendProgress = (phase: 'extract' | 'transcribe', percent: number) => {
+    if (event.sender.isDestroyed()) return;
+    event.sender.send('subtitles:transcribeProgress', {
+      id,
+      phase,
+      percent: Math.max(0, Math.min(100, percent)),
+    });
+  };
+  const cancelledResult = { ok: false, cancelled: true, error: 'Đã hủy nhận dạng phụ đề.' };
+
+  try {
+    // 1. Extract 16 kHz mono WAV of the clip's source range + audio stream.
+    entry.phase = 'extract';
+    sendProgress('extract', 0);
+    const extractArgs = buildWhisperExtractArgs({
+      inputPath: mediaPath,
+      outputPath: wavPath,
+      sourceIn: safeIn,
+      duration,
+      audioStream,
+    });
+    const extract = await runTrackedProcess(entry, FFMPEG, extractArgs, ffmpegEnv());
+    if (entry.cancelled) return cancelledResult;
+    if (extract.error) {
+      return { ok: false, error: `Không chạy được FFmpeg: ${extract.error}`, stderrTail: tailLines(extract.stderr) };
+    }
+    if (extract.code !== 0 || !existsSync(wavPath)) {
+      return {
+        ok: false,
+        code: extract.code,
+        error: `Trích âm thanh thất bại (mã ${extract.code ?? '?'}).`,
+        stderrTail: tailLines(extract.stderr),
+      };
+    }
+
+    // 2. Run whisper.cpp: Vietnamese, SRT output.
+    entry.phase = 'transcribe';
+    sendProgress('transcribe', 0);
+    const whisperArgs = buildWhisperArgs({
+      modelPath: status.model,
+      wavPath,
+      outputBase,
+    });
+    let lastProgress = -1;
+    const onLine = (line: string) => {
+      const pct = parseWhisperProgress(line, duration);
+      if (pct !== null && Math.floor(pct) !== lastProgress) {
+        lastProgress = Math.floor(pct);
+        sendProgress('transcribe', pct);
+      }
+    };
+    const run = await runTrackedProcess(entry, status.binary, whisperArgs, process.env, onLine);
+    if (entry.cancelled) return cancelledResult;
+    if (run.error) {
+      return { ok: false, error: `Không chạy được whisper.cpp: ${run.error}`, stderrTail: tailLines(run.stderr) };
+    }
+    if (run.code !== 0) {
+      return {
+        ok: false,
+        code: run.code,
+        error: `whisper.cpp thất bại (mã ${run.code ?? '?'}).`,
+        stderrTail: tailLines(run.stderr),
+      };
+    }
+    if (!existsSync(srtPath)) {
+      return {
+        ok: false,
+        error: 'whisper.cpp không tạo ra tệp phụ đề (clip có thể không có tiếng nói).',
+        stderrTail: tailLines(run.stderr),
+      };
+    }
+    const srt = readFileSync(srtPath, 'utf8');
+    if (!srt.trim()) {
+      return {
+        ok: false,
+        error: 'whisper.cpp không nhận dạng được lời nói nào trong clip.',
+        stderrTail: tailLines(run.stderr),
+      };
+    }
+    sendProgress('transcribe', 100);
+    return {
+      ok: true,
+      srt,
+      engine: path.basename(status.binary),
+      model: path.basename(status.model),
+      durationSeconds: duration,
+    };
+  } finally {
+    activeTranscribes.delete(id);
+    removeFileQuietly(wavPath);
+    removeFileQuietly(srtPath);
+  }
+});
+
+ipcMain.handle('subtitles:transcribeCancel', async (_e, id: string) => {
+  const entry = activeTranscribes.get(String(id ?? ''));
+  if (!entry || !entry.proc) return { cancelled: false };
+  entry.cancelled = true;
+  const proc = entry.proc;
+  try {
+    proc.kill('SIGTERM');
+  } catch {}
+  const timer = setTimeout(() => {
+    try {
+      proc.kill('SIGKILL');
+    } catch {}
+  }, 1500);
+  if (typeof timer.unref === 'function') timer.unref();
+  return { cancelled: true };
+});
+
+ipcMain.handle('subtitles:exportSrt', async (_e, req: any) => {
+  const content = String(req?.content ?? '');
+  if (!content.trim()) return { error: 'Không có phụ đề để xuất.' };
+  let target = '';
+  const testOut = String(process.env.KCUT_TEST_SRT_EXPORT_PATH || '').trim();
+  if (testOut) {
+    target = testOut;
+  } else {
+    let dir = '';
+    try {
+      dir = app.getPath('documents');
+    } catch {
+      dir = path.join(process.env.HOME || '', 'Documents');
+    }
+    const suggested = safeFileName(String(req?.suggestedName || 'phu-de'));
+    const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const res = await dialog.showSaveDialog(win, {
+      title: 'Xuất phụ đề SRT',
+      defaultPath: path.join(dir, `${suggested}.srt`),
+      filters: [{ name: 'Phụ đề SRT', extensions: ['srt'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    target = res.filePath;
+  }
+  try {
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, content, 'utf8');
+    return { path: target };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
@@ -1140,4 +1603,17 @@ app.on('before-quit', () => {
     } catch {}
   }
   activeExports.clear();
+  for (const entry of activeTranscribes.values()) {
+    try {
+      entry.cancelled = true;
+      entry.proc?.kill('SIGKILL');
+    } catch {}
+  }
+  activeTranscribes.clear();
+  if (activeModelDownload) {
+    try {
+      activeModelDownload.cancelled = true;
+      activeModelDownload.controller.abort();
+    } catch {}
+  }
 });

@@ -284,6 +284,7 @@
     </label>
     <button class="text-btn" onclick={() => editor.addTextClip()} title="Thêm clip chữ tại playhead trên track T1">+ Chữ</button>
     <button class="text-btn" onclick={() => void editor.importSrtDialog()} title="Nhập tệp phụ đề .srt thành clip chữ">Nhập phụ đề .srt</button>
+    <button class="text-btn" onclick={() => void editor.exportSrtDialog()} title="Xuất toàn bộ phụ đề trên track T1 thành tệp .srt">Xuất phụ đề .srt</button>
     <span class="snap-hint">Bắt dính: playhead · mép clip · 00:00 (≤{SNAP_PX}px) · Ctrl+lăn chuột để zoom</span>
   </div>
 

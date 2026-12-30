@@ -12,6 +12,6 @@
     "resolveJsonModule": true,
     "types": ["node", "electron"]
   },
-  "include": ["electron/main.ts", "electron/preload.ts", "electron/exportGraph.ts", "electron/recorder.ts", "src/lib/srt.ts"],
+  "include": ["electron/main.ts", "electron/preload.ts", "electron/exportGraph.ts", "electron/recorder.ts", "electron/whisper.ts", "src/lib/srt.ts"],
   "exclude": ["node_modules", "dist", "out"]
 }

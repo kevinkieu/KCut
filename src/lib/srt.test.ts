@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { parseSrt, parseSrtTime, stripHtmlTags } from './srt';
+import {
+  formatSrtTime,
+  offsetSrtCues,
+  parseSrt,
+  parseSrtTime,
+  serializeSrt,
+  stripHtmlTags,
+  textClipsToSrt,
+} from './srt';
 
 describe('parseSrtTime', () => {
   it('parses comma and dot milliseconds and rejects invalid values', () => {
@@ -105,5 +113,42 @@ describe('parseSrt', () => {
     expect(res.skipped).toBe(4);
     expect(res.cues).toHaveLength(1);
     expect(res.cues[0].text).toBe('Cue tốt');
+  });
+});
+
+describe('SRT serialization helpers', () => {
+  it('formats SRT timestamps', () => {
+    expect(formatSrtTime(0)).toBe('00:00:00,000');
+    expect(formatSrtTime(1.5)).toBe('00:00:01,500');
+    expect(formatSrtTime(3723.004)).toBe('01:02:03,004');
+    expect(formatSrtTime(-5)).toBe('00:00:00,000');
+  });
+
+  it('offsets cues by the clip start', () => {
+    const cues = [{ index: 1, start: 1, end: 2.5, text: 'Xin chào' }];
+    expect(offsetSrtCues(cues, 10)).toEqual([{ index: 1, start: 11, end: 12.5, text: 'Xin chào' }]);
+    expect(offsetSrtCues(cues, Number.NaN)).toEqual(cues);
+  });
+
+  it('serializes cues to SRT', () => {
+    expect(
+      serializeSrt([
+        { index: 0, start: 0, end: 1.2, text: 'Xin chào' },
+        { index: 0, start: 2, end: 3, text: 'Tạm biệt' },
+      ]),
+    ).toBe('1\n00:00:00,000 --> 00:00:01,200\nXin chào\n\n2\n00:00:02,000 --> 00:00:03,000\nTạm biệt\n');
+    expect(serializeSrt([])).toBe('');
+  });
+
+  it('builds SRT from text clips sorted by start, skipping empty/non-text', () => {
+    const clips = [
+      { kind: 'text', start: 5, duration: 1, text: 'Sau' },
+      { kind: 'media', start: 0, duration: 4, text: 'bỏ' },
+      { kind: 'text', start: 1, duration: 1, text: 'Trước' },
+      { kind: 'text', start: 2, duration: 1, text: '   ' },
+    ];
+    expect(textClipsToSrt(clips)).toBe(
+      '1\n00:00:01,000 --> 00:00:02,000\nTrước\n\n2\n00:00:05,000 --> 00:00:06,000\nSau\n',
+    );
   });
 });

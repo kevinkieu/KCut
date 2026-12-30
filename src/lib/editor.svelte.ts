@@ -1,8 +1,16 @@
 // Editor state: Svelte 5 runes wrapper around the pure project model + history.
 import * as P from './project';
 import type { Clip, ClipPatch, MediaAsset, OpResult, Project, Track } from './project';
-import type { ProbeMediaResult, WaveformPeaks } from '../global';
-import { parseSrt } from './srt';
+import type {
+  ProbeMediaResult,
+  SrtExportResult,
+  WaveformPeaks,
+  WhisperEngineStatus,
+  WhisperModelDownloadResult,
+  WhisperModelProgress,
+  WhisperTranscribeResult,
+} from '../global';
+import { offsetSrtCues, parseSrt, textClipsToSrt, type SrtCue } from './srt';
 
 const EPS = 1e-6;
 const HISTORY_LIMIT = 100;
@@ -23,8 +31,18 @@ export class Editor {
   revision = $state(0);
   missingIds = $state<Record<string, boolean>>({});
   waveforms = $state<Record<string, WaveformPeaks | null>>({});
+  // Automatic Vietnamese subtitles (whisper.cpp local).
+  whisperStatus = $state<WhisperEngineStatus | null>(null);
+  whisperPhase = $state<'idle' | 'downloading' | 'transcribing' | 'done' | 'error'>('idle');
+  whisperPercent = $state(0);
+  whisperMessage = $state('');
+  whisperStderrTail = $state('');
+  whisperTarget = $state('');
+  whisperModelProgress = $state<WhisperModelProgress | null>(null);
+  transcribeId = $state<string | null>(null);
 
   private waveformPending = new Map<string, Promise<WaveformPeaks | null>>();
+  private whisperListenersBound = false;
 
   private gestureSnapshot: string | null = null;
   private noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -675,27 +693,32 @@ export class Editor {
     return true;
   }
 
-  importSrtContent(
-    content: string,
+  private insertSrtCues(
+    cues: SrtCue[],
+    meta: { skipped: number; overlapping: number },
     sourceName = '',
+    offset = 0,
+    verb = 'Đã nhập',
   ): { imported: number; skipped: number; overlapping: number } {
-    const parsed = parseSrt(content);
     const track = this.textTrack();
     if (!track) {
       this.toast('Không có track chữ');
-      return { imported: 0, skipped: parsed.skipped, overlapping: parsed.overlapping };
+      return { imported: 0, skipped: meta.skipped, overlapping: meta.overlapping };
     }
     if (track.locked) {
       this.toast(`Track ${track.name} đang khóa`);
-      return { imported: 0, skipped: parsed.skipped, overlapping: parsed.overlapping };
+      return { imported: 0, skipped: meta.skipped, overlapping: meta.overlapping };
     }
     let next = this.project;
     let imported = 0;
-    let skipped = parsed.skipped;
+    let skipped = meta.skipped;
+    let overlapping = meta.overlapping;
     let firstId: string | null = null;
-    for (const cue of parsed.cues) {
+    for (const cue of cues) {
+      const desiredStart = Math.max(0, cue.start + offset);
       const duration = Math.max(P.MIN_CLIP_DURATION, cue.end - cue.start);
-      const start = P.findFreeStart(next, track.id, Math.max(0, cue.start), duration);
+      const start = P.findFreeStart(next, track.id, desiredStart, duration);
+      if (Math.abs(start - desiredStart) > EPS) overlapping += 1;
       const draft = P.defaultTextClip(track.id, start, next.canvas, {
         text: cue.text,
         duration,
@@ -715,10 +738,25 @@ export class Editor {
     }
     const parts: string[] = [];
     if (sourceName) parts.push(`Phụ đề ${sourceName}:`);
-    parts.push(`Đã nhập ${imported} phụ đề, bỏ qua ${skipped}`);
-    if (parsed.overlapping > 0) parts.push(`· điều chỉnh ${parsed.overlapping} cue chồng nhau`);
+    parts.push(`${verb} ${imported} phụ đề, bỏ qua ${skipped}`);
+    if (overlapping > 0) parts.push(`· điều chỉnh ${overlapping} cue chồng nhau`);
     this.toast(parts.join(' '));
-    return { imported, skipped, overlapping: parsed.overlapping };
+    return { imported, skipped, overlapping };
+  }
+
+  importSrtContent(
+    content: string,
+    sourceName = '',
+    offset = 0,
+  ): { imported: number; skipped: number; overlapping: number } {
+    const parsed = parseSrt(content);
+    return this.insertSrtCues(
+      parsed.cues,
+      { skipped: parsed.skipped, overlapping: parsed.overlapping },
+      sourceName,
+      offset,
+      'Đã nhập',
+    );
   }
 
   async importSrtDialog(): Promise<void> {
@@ -729,6 +767,284 @@ export class Editor {
       return;
     }
     this.importSrtContent(res.content, res.name);
+  }
+
+  // ----- automatic Vietnamese subtitles (whisper.cpp) -----
+
+  private ensureWhisperListeners(): void {
+    if (this.whisperListenersBound) return;
+    this.whisperListenersBound = true;
+    window.kcut.onWhisperModelProgress((p) => {
+      this.whisperModelProgress = p;
+      this.whisperPercent = p.percent;
+      if (p.status === 'downloading') {
+        this.whisperPhase = 'downloading';
+        this.whisperMessage = `Đang tải mô hình ${p.modelName} ${Math.round(p.percent)}%`;
+      } else if (p.status === 'done') {
+        this.whisperPhase = 'done';
+        this.whisperPercent = 100;
+        this.whisperMessage = `Đã tải mô hình ${p.modelName}`;
+      } else if (p.status === 'cancelled') {
+        this.whisperPhase = 'idle';
+        this.whisperMessage = p.message || 'Đã hủy tải mô hình';
+      } else if (p.status === 'error') {
+        this.whisperPhase = 'error';
+        this.whisperMessage = p.message || 'Tải mô hình thất bại';
+      }
+    });
+    window.kcut.onTranscribeProgress((p) => {
+      if (this.transcribeId && p.id !== this.transcribeId) return;
+      this.whisperPercent = p.percent;
+      this.whisperPhase = 'transcribing';
+      this.whisperMessage =
+        p.phase === 'extract' ? 'Đang trích âm thanh...' : `Đang nghe ${Math.round(p.percent)}%`;
+    });
+  }
+
+  async refreshWhisperStatus(): Promise<WhisperEngineStatus | null> {
+    this.ensureWhisperListeners();
+    try {
+      this.whisperStatus = await window.kcut.whisperStatus();
+    } catch (err) {
+      this.whisperStatus = null;
+      this.whisperPhase = 'error';
+      this.whisperMessage = `Không kiểm tra được whisper.cpp: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    return this.whisperStatus;
+  }
+
+  get whisperStatusLabel(): string {
+    if (this.whisperPhase === 'downloading') return `Đang tải ${Math.round(this.whisperPercent)}%`;
+    if (this.whisperPhase === 'transcribing') {
+      return this.whisperMessage || `Đang nghe ${Math.round(this.whisperPercent)}%`;
+    }
+    if (this.whisperPhase === 'done') return this.whisperMessage || 'Xong';
+    if (this.whisperPhase === 'error') return this.whisperMessage || 'Lỗi';
+    if (this.whisperStatus && !this.whisperStatus.ok) return 'Chưa có mô hình';
+    if (this.whisperStatus?.ok) return 'Sẵn sàng';
+    return '';
+  }
+
+  async downloadWhisperModel(): Promise<boolean> {
+    this.ensureWhisperListeners();
+    if (this.whisperPhase === 'downloading') return false;
+    this.whisperPhase = 'downloading';
+    this.whisperPercent = 0;
+    this.whisperStderrTail = '';
+    this.whisperMessage = 'Đang tải mô hình...';
+    try {
+      const res: WhisperModelDownloadResult = await window.kcut.downloadWhisperModel();
+      await this.refreshWhisperStatus();
+      if (res.ok) {
+        this.whisperPhase = 'done';
+        this.whisperPercent = 100;
+        this.whisperMessage = res.fallback
+          ? 'Đã tải mô hình dự phòng ggml-small.bin'
+          : 'Đã tải mô hình nhận dạng giọng nói';
+        this.toast(res.fallback ? 'Đã tải mô hình dự phòng ggml-small.bin' : 'Đã tải mô hình nhận dạng giọng nói');
+        return true;
+      }
+      if (res.cancelled) {
+        this.whisperPhase = 'idle';
+        this.whisperMessage = 'Đã hủy tải mô hình';
+        this.toast(this.whisperMessage);
+        return false;
+      }
+      this.whisperPhase = 'error';
+      this.whisperMessage = res.error || 'Tải mô hình thất bại';
+      this.toast(this.whisperMessage);
+      return false;
+    } catch (err) {
+      this.whisperPhase = 'error';
+      this.whisperMessage = `Tải mô hình thất bại: ${err instanceof Error ? err.message : String(err)}`;
+      this.toast(this.whisperMessage);
+      return false;
+    }
+  }
+
+  async cancelWhisperDownload(): Promise<void> {
+    try {
+      await window.kcut.cancelWhisperDownload();
+    } catch {}
+  }
+
+  async cancelTranscription(): Promise<void> {
+    const id = this.transcribeId;
+    if (!id) return;
+    try {
+      await window.kcut.cancelTranscribe(id);
+      this.whisperMessage = 'Đang hủy nhận dạng phụ đề...';
+    } catch {}
+  }
+
+  async transcribeClip(clipId: string): Promise<boolean> {
+    const clip = P.getClip(this.project, clipId);
+    if (!clip) {
+      this.toast('Không tìm thấy clip để nhận dạng phụ đề');
+      return false;
+    }
+    if (P.isTextClip(clip) || !clip.mediaId) {
+      this.toast('Chỉ nhận dạng được clip media có âm thanh');
+      return false;
+    }
+    const media = P.getMedia(this.project, clip.mediaId);
+    if (!media) {
+      this.toast('Không tìm thấy media của clip');
+      return false;
+    }
+    if (!media.hasAudio || media.kind === 'image') {
+      this.toast('Clip không có âm thanh để nhận dạng phụ đề');
+      return false;
+    }
+    const span =
+      clip.sourceOut - clip.sourceIn > EPS ? clip.sourceOut - clip.sourceIn : P.clipSourceSpan(clip);
+    return this.runTranscription({
+      mediaPath: media.path,
+      sourceIn: clip.sourceIn,
+      duration: Math.max(P.MIN_CLIP_DURATION, span),
+      audioStream: clip.audioStream ?? 0,
+      offset: clip.start,
+      label: media.name,
+    });
+  }
+
+  async transcribeMediaAsset(mediaId: string): Promise<boolean> {
+    const media = P.getMedia(this.project, mediaId);
+    if (!media) {
+      this.toast('Không tìm thấy media để nhận dạng phụ đề');
+      return false;
+    }
+    if (!media.hasAudio || media.kind === 'image') {
+      this.toast('Media không có âm thanh để nhận dạng phụ đề');
+      return false;
+    }
+    return this.runTranscription({
+      mediaPath: media.path,
+      sourceIn: 0,
+      duration: Math.max(P.MIN_CLIP_DURATION, media.duration),
+      audioStream: 0,
+      offset: 0,
+      label: media.name,
+    });
+  }
+
+  private async runTranscription(opts: {
+    mediaPath: string;
+    sourceIn: number;
+    duration: number;
+    audioStream: number;
+    offset: number;
+    label: string;
+  }): Promise<boolean> {
+    this.ensureWhisperListeners();
+    if (this.whisperPhase === 'downloading') {
+      this.toast('Đang tải mô hình, vui lòng chờ');
+      return false;
+    }
+    if (this.transcribeId) {
+      this.toast('Đang có tiến trình nhận dạng phụ đề khác');
+      return false;
+    }
+    await this.refreshWhisperStatus();
+    if (this.whisperStatus && !this.whisperStatus.ok) {
+      this.whisperPhase = 'error';
+      this.whisperMessage = this.whisperStatus.message || 'Chưa có whisper.cpp hoặc mô hình';
+      this.whisperStderrTail = '';
+      this.toast(this.whisperMessage);
+      return false;
+    }
+    const id = `sub-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    this.transcribeId = id;
+    this.whisperPhase = 'transcribing';
+    this.whisperPercent = 0;
+    this.whisperMessage = 'Đang trích âm thanh...';
+    this.whisperStderrTail = '';
+    this.whisperTarget = opts.label;
+    try {
+      const res: WhisperTranscribeResult = await window.kcut.transcribeMedia({
+        id,
+        mediaPath: opts.mediaPath,
+        sourceIn: opts.sourceIn,
+        duration: opts.duration,
+        audioStream: opts.audioStream,
+      });
+      if (res.cancelled) {
+        this.whisperPhase = 'idle';
+        this.whisperMessage = 'Đã hủy nhận dạng phụ đề';
+        this.toast(this.whisperMessage);
+        return false;
+      }
+      if (!res.ok || !res.srt) {
+        this.whisperPhase = 'error';
+        this.whisperMessage = res.error || 'Nhận dạng phụ đề thất bại';
+        this.whisperStderrTail = res.stderrTail || '';
+        this.toast(this.whisperMessage);
+        return false;
+      }
+      const parsed = parseSrt(res.srt);
+      if (parsed.cues.length === 0) {
+        this.whisperPhase = 'error';
+        this.whisperMessage = 'Không nhận dạng được lời nói nào trong clip';
+        this.whisperStderrTail = res.stderrTail || '';
+        this.toast(this.whisperMessage);
+        return false;
+      }
+      const cues = offsetSrtCues(parsed.cues, opts.offset);
+      const inserted = this.insertSrtCues(
+        cues,
+        { skipped: parsed.skipped, overlapping: parsed.overlapping },
+        opts.label,
+        0,
+        'Đã tạo',
+      );
+      if (inserted.imported > 0) {
+        this.whisperPhase = 'done';
+        this.whisperPercent = 100;
+        this.whisperMessage = `Xong: ${inserted.imported} phụ đề`;
+        return true;
+      }
+      this.whisperPhase = 'error';
+      this.whisperMessage = 'Không thêm được phụ đề nào vào track T1';
+      return false;
+    } catch (err) {
+      this.whisperPhase = 'error';
+      this.whisperMessage = `Nhận dạng phụ đề thất bại: ${err instanceof Error ? err.message : String(err)}`;
+      this.whisperStderrTail = '';
+      this.toast(this.whisperMessage);
+      return false;
+    } finally {
+      if (this.transcribeId === id) this.transcribeId = null;
+    }
+  }
+
+  async exportSrtDialog(): Promise<void> {
+    const track = this.textTrack();
+    const clips = track
+      ? P.clipsOnTrack(this.project, track.id).filter((c) => P.isTextClip(c))
+      : this.project.clips.filter((c) => P.isTextClip(c));
+    if (!clips.length) {
+      this.toast('Chưa có phụ đề trên T1 để xuất');
+      return;
+    }
+    const content = textClipsToSrt(clips);
+    if (!content.trim()) {
+      this.toast('Chưa có nội dung phụ đề để xuất');
+      return;
+    }
+    try {
+      const res: SrtExportResult | null = await window.kcut.exportSrt({
+        content,
+        suggestedName: `${this.project.name} - phụ đề`,
+      });
+      if (!res) return;
+      if (res.error) {
+        this.toast(`Không xuất được phụ đề: ${res.error}`);
+        return;
+      }
+      if (res.path) this.toast(`Đã xuất phụ đề: ${res.path}`);
+    } catch (err) {
+      this.toast(`Không xuất được phụ đề: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   setClipStart(clipId: string, start: number): boolean {

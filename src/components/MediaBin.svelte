@@ -113,11 +113,20 @@
               onclick={(e) => { e.stopPropagation(); void editor.relinkMedia(m.id); }}
             >Gắn lại</button>
           {:else}
-            <button
-              class="add-btn"
-              title="Thêm vào timeline tại playhead"
-              onclick={(e) => { e.stopPropagation(); editor.addMediaToTrack(m.id); }}
-            >+ Thêm</button>
+            <div class="card-actions">
+              {#if m.hasAudio && m.kind !== 'image'}
+                <button
+                  class="add-btn sub-btn"
+                  title="Nhận dạng giọng nói tiếng Việt và thêm phụ đề vào T1"
+                  onclick={(e) => { e.stopPropagation(); void editor.transcribeMediaAsset(m.id); }}
+                >Phụ đề</button>
+              {/if}
+              <button
+                class="add-btn"
+                title="Thêm vào timeline tại playhead"
+                onclick={(e) => { e.stopPropagation(); editor.addMediaToTrack(m.id); }}
+              >+ Thêm</button>
+            </div>
           {/if}
         </div>
       {/each}
@@ -279,10 +288,25 @@
     font-size: 10px;
     color: #8896aa;
   }
+  .card-actions {
+    display: flex;
+    gap: 4px;
+    margin: 2px 8px 8px;
+  }
   .add-btn {
     margin: 2px 8px 8px;
     font-size: 11px;
     padding: 4px 6px;
     text-align: center;
   }
+  .card-actions .add-btn {
+    flex: 1;
+    margin: 0;
+  }
+  .sub-btn {
+    border-color: #2563eb;
+    background: #172554;
+    color: #bfdbfe;
+  }
+  .sub-btn:hover { background: #1e3a8a; }
 </style>

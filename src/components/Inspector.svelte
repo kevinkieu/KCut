@@ -2,6 +2,7 @@
   import type { Editor } from '../lib/editor.svelte';
   import * as P from '../lib/project';
   import { formatDuration, kindLabel, trackRoleLabel } from '../lib/format';
+  import AutoSubtitle from './AutoSubtitle.svelte';
 
   let { editor }: { editor: Editor } = $props();
 
@@ -223,6 +224,10 @@
         {/if}
       </div>
     </div>
+
+    {#if !isText && media && media.hasAudio && media.kind !== 'image'}
+      <AutoSubtitle editor={editor} clipId={clip.id} />
+    {/if}
 
     {#if isText}
       <div class="group">

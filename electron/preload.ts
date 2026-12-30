@@ -136,6 +136,63 @@ export interface RecorderResult {
   webcamPip?: WebcamPipConfig | null;
 }
 
+export interface WhisperEngineStatus {
+  ok: boolean;
+  testHook: boolean;
+  binary: string | null;
+  model: string | null;
+  modelName: string | null;
+  modelDir: string;
+  systemModelDir: string;
+  modelDownloadName: string;
+  modelUrl: string;
+  needsBinary: boolean;
+  needsModel: boolean;
+  message: string;
+}
+
+export interface WhisperModelProgress {
+  percent: number;
+  receivedBytes: number;
+  totalBytes: number;
+  modelName: string;
+  status: 'downloading' | 'done' | 'cancelled' | 'error';
+  message?: string;
+}
+
+export interface WhisperModelDownloadResult {
+  ok: boolean;
+  path?: string;
+  cancelled?: boolean;
+  error?: string;
+  fallback?: boolean;
+}
+
+export interface WhisperTranscribeProgress {
+  id: string;
+  phase: 'extract' | 'transcribe';
+  percent: number;
+}
+
+export interface WhisperTranscribeResult {
+  ok: boolean;
+  srt?: string;
+  engine?: string;
+  model?: string;
+  durationSeconds?: number;
+  error?: string;
+  stderrTail?: string;
+  cancelled?: boolean;
+  code?: number | null;
+  needsBinary?: boolean;
+  needsModel?: boolean;
+}
+
+export interface SrtExportResult {
+  path?: string;
+  error?: string;
+}
+
 export interface KCutAPI {
   // legacy prototype helpers
   openVideo: () => Promise<string | null>;
@@ -159,6 +216,21 @@ export interface KCutAPI {
   }) => Promise<{ path: string } | null>;
   openProject: () => Promise<{ path: string; content: string } | null>;
   openSrtDialog: () => Promise<{ path: string; name: string; content: string } | { error: string } | null>;
+  // automatic Vietnamese subtitles (whisper.cpp local)
+  whisperStatus: () => Promise<WhisperEngineStatus>;
+  downloadWhisperModel: () => Promise<WhisperModelDownloadResult>;
+  cancelWhisperDownload: () => Promise<{ cancelled: boolean }>;
+  onWhisperModelProgress: (cb: (p: WhisperModelProgress) => void) => () => void;
+  transcribeMedia: (req: {
+    id: string;
+    mediaPath: string;
+    sourceIn: number;
+    duration: number;
+    audioStream?: number;
+  }) => Promise<WhisperTranscribeResult>;
+  cancelTranscribe: (id: string) => Promise<{ cancelled: boolean }>;
+  onTranscribeProgress: (cb: (p: WhisperTranscribeProgress) => void) => () => void;
+  exportSrt: (req: { content: string; suggestedName?: string }) => Promise<SrtExportResult | null>;
   // autosave
   autosaveWrite: (content: string) => Promise<{ path: string; savedAt: number }>;
   autosaveRead: () => Promise<{ content: string; savedAt: number } | null>;
@@ -219,6 +291,22 @@ const api: KCutAPI = {
   saveProject: (req) => ipcRenderer.invoke('project:save', req),
   openProject: () => ipcRenderer.invoke('project:open'),
   openSrtDialog: () => ipcRenderer.invoke('subtitles:openDialog'),
+  whisperStatus: () => ipcRenderer.invoke('subtitles:whisperStatus'),
+  downloadWhisperModel: () => ipcRenderer.invoke('subtitles:modelDownload'),
+  cancelWhisperDownload: () => ipcRenderer.invoke('subtitles:modelDownloadCancel'),
+  onWhisperModelProgress: (cb) => {
+    const h = (_e: any, p: any) => cb(p);
+    ipcRenderer.on('subtitles:modelProgress', h);
+    return () => ipcRenderer.removeListener('subtitles:modelProgress', h);
+  },
+  transcribeMedia: (req) => ipcRenderer.invoke('subtitles:transcribe', req),
+  cancelTranscribe: (id) => ipcRenderer.invoke('subtitles:transcribeCancel', id),
+  onTranscribeProgress: (cb) => {
+    const h = (_e: any, p: any) => cb(p);
+    ipcRenderer.on('subtitles:transcribeProgress', h);
+    return () => ipcRenderer.removeListener('subtitles:transcribeProgress', h);
+  },
+  exportSrt: (req) => ipcRenderer.invoke('subtitles:exportSrt', req),
   autosaveWrite: (content) => ipcRenderer.invoke('autosave:write', content),
   autosaveRead: () => ipcRenderer.invoke('autosave:read'),
   autosaveClear: () => ipcRenderer.invoke('autosave:clear'),

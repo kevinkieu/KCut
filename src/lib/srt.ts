@@ -117,3 +117,63 @@ export function parseSrt(input: string): SrtParseResult {
 
   return { cues, skipped, overlapping };
 }
+
+/** Formats seconds as SRT timestamp `HH:MM:SS,mmm`. */
+export function formatSrtTime(seconds: number): string {
+  const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+  const totalMs = Math.round(safe * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const s = totalSec % 60;
+  const m = Math.floor(totalSec / 60) % 60;
+  const h = Math.floor(totalSec / 3600);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+/** Shifts every cue by `offsetSeconds` (e.g. the clip start on the timeline). */
+export function offsetSrtCues(cues: SrtCue[], offsetSeconds: number): SrtCue[] {
+  const offset = Number.isFinite(offsetSeconds) ? offsetSeconds : 0;
+  return cues.map((cue) => ({
+    ...cue,
+    start: cue.start + offset,
+    end: cue.end + offset,
+  }));
+}
+
+/** Serializes cues to SRT (1-based indices, CRLF-free LF endings, trailing newline). */
+export function serializeSrt(cues: SrtCue[]): string {
+  if (!cues.length) return '';
+  return (
+    cues
+      .map((cue, i) => {
+        const text = String(cue.text ?? '').trim();
+        return `${i + 1}\n${formatSrtTime(cue.start)} --> ${formatSrtTime(cue.end)}\n${text}\n`;
+      })
+      .join('\n')
+  );
+}
+
+export interface SrtTextClip {
+  kind?: string;
+  start: number;
+  duration: number;
+  text?: string;
+}
+
+/**
+ * Builds an SRT string from text clips (T1), sorted by timeline start.
+ * Non-text clips and clips with empty text are skipped.
+ */
+export function textClipsToSrt(clips: SrtTextClip[]): string {
+  const cues: SrtCue[] = clips
+    .map((clip, order) => ({ clip, order }))
+    .filter(({ clip }) => clip.kind === 'text' && String(clip.text ?? '').trim().length > 0)
+    .sort((a, b) => a.clip.start - b.clip.start || a.order - b.order)
+    .map(({ clip }) => ({
+      index: 0,
+      start: Math.max(0, clip.start),
+      end: Math.max(0, clip.start + Math.max(SRT_MIN_CUE_DURATION, clip.duration)),
+      text: String(clip.text ?? '').trim(),
+    }));
+  return serializeSrt(cues);
+}
