@@ -8,6 +8,7 @@
   import Timeline from './components/Timeline.svelte';
   import ExportPanel from './components/ExportPanel.svelte';
   import RecorderPanel from './components/RecorderPanel.svelte';
+  import kcutIcon from './assets/kcut-icon.png';
 
   const editor = new Editor();
 
@@ -160,7 +161,7 @@
 <div class="app">
   <header class="topbar">
     <div class="brand">
-      <span class="logo">🎬</span>
+      <img class="logo" src={kcutIcon} alt="KCut" />
       <span class="brand-name">KCut</span>
       <span class="brand-sub">Dự án:</span>
       <input
@@ -285,7 +286,7 @@
     gap: 8px;
     min-width: 0;
   }
-  .logo { font-size: 18px; }
+  .logo { width: 26px; height: 26px; border-radius: 6px; }
   .brand-name { font-size: 15px; font-weight: 700; letter-spacing: 0.3px; }
   .brand-sub { font-size: 11px; color: #7f8ea3; margin-left: 6px; }
   .project-name {
