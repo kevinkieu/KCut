@@ -524,6 +524,115 @@ export function findFreeStart(
   return start;
 }
 
+// ---------------------------------------------------------------------------
+// Webcam PiP placement (synchronized webcam overlay)
+// ---------------------------------------------------------------------------
+
+export type PipCorner = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+export const PIP_CORNERS: PipCorner[] = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
+/** Distance from the canvas edge to the PiP box, in canvas pixels. */
+export const PIP_MARGIN = 32;
+
+export interface PipPlacement {
+  /** Scaled PiP box size on the canvas (even pixels). */
+  width: number;
+  height: number;
+  /** Center offset from the canvas center (matches Clip.x / Clip.y). */
+  x: number;
+  y: number;
+}
+
+function evenRound(v: number): number {
+  return Math.max(2, Math.round(v / 2) * 2);
+}
+
+/**
+ * Pure PiP placement math: fits the source aspect into a box of
+ * (canvas * scale), then anchors it in the chosen corner with `margin`.
+ * Returns the clip center offsets (x/y) used by Clip and the export graph.
+ */
+export function pipPlacement(
+  canvas: { width: number; height: number },
+  opts: {
+    corner: PipCorner;
+    scale: number;
+    margin?: number;
+    sourceWidth?: number;
+    sourceHeight?: number;
+  },
+): PipPlacement {
+  const margin = Math.max(0, opts.margin ?? PIP_MARGIN);
+  const scale = clamp(opts.scale, 0.05, 1);
+  const sw = opts.sourceWidth && opts.sourceWidth > 0 ? opts.sourceWidth : 16;
+  const sh = opts.sourceHeight && opts.sourceHeight > 0 ? opts.sourceHeight : 9;
+  const boxW = canvas.width * scale;
+  const boxH = canvas.height * scale;
+  const fit = Math.min(boxW / sw, boxH / sh);
+  const width = evenRound(sw * fit);
+  const height = evenRound(sh * fit);
+  const left = opts.corner.endsWith('left') ? margin : canvas.width - margin - width;
+  const top = opts.corner.startsWith('top') ? margin : canvas.height - margin - height;
+  const x = Math.round(left + width / 2 - canvas.width / 2);
+  const y = Math.round(top + height / 2 - canvas.height / 2);
+  return { width, height, x, y };
+}
+
+/** Webcam clip start: screen clip start plus the measured webcam offset (ms). */
+export function webcamTimelineStart(screenStart: number, offsetMs: number): number {
+  const base = Number.isFinite(screenStart) ? Math.max(0, screenStart) : 0;
+  const offset = Number.isFinite(offsetMs) ? offsetMs / 1000 : 0;
+  return Math.max(0, Math.round((base + offset) * 1000) / 1000);
+}
+
+export interface WebcamPipConfig {
+  corner: PipCorner;
+  scale: number;
+  radius: number;
+  borderWidth: number;
+  borderColor: string;
+}
+
+/**
+ * Builds the Clip overrides for the webcam PiP clip placed on V2:
+ * start = screen start + measured offset, scaled + corner-anchored, rounded
+ * corners/border applied, and audio muted (volume 0; mic is already separate).
+ */
+export function webcamClipOverrides(
+  media: Pick<MediaAsset, 'width' | 'height' | 'duration'>,
+  opts: {
+    screenStart: number;
+    offsetMs: number;
+    canvas: { width: number; height: number };
+    pip: WebcamPipConfig;
+    margin?: number;
+  },
+): Partial<Clip> {
+  const start = webcamTimelineStart(opts.screenStart, opts.offsetMs);
+  const placement = pipPlacement(opts.canvas, {
+    corner: opts.pip.corner,
+    scale: opts.pip.scale,
+    margin: opts.margin,
+    sourceWidth: media.width,
+    sourceHeight: media.height,
+  });
+  const duration = Math.max(MIN_CLIP_DURATION, media.duration);
+  return {
+    start,
+    duration,
+    sourceIn: 0,
+    sourceOut: duration,
+    volume: 0,
+    opacity: 1,
+    scale: clamp(opts.pip.scale, 0.05, 1),
+    x: placement.x,
+    y: placement.y,
+    cornerRadius: clamp(opts.pip.radius, 0, MAX_CORNER_RADIUS),
+    borderWidth: clamp(opts.pip.borderWidth, 0, MAX_BORDER_WIDTH),
+    borderColor: normalizeHexColor(opts.pip.borderColor),
+    audioStream: 0,
+  };
+}
+
 /** Bounds summary for trimming. */
 function neighborBounds(
   project: Project,

@@ -22,6 +22,7 @@ import {
   listPactlSources,
   splitAudioSources,
   listWindowsSystem,
+  listWebcamsSystem,
   resolveCaptureArea,
   regionPickerHtml,
   type RecorderSettings,
@@ -1035,6 +1036,20 @@ async function startRecordingFromSettings(patch?: any): Promise<RecorderFinal> {
     micAudio: settings.micAudio,
     desktopSource: settings.desktopSource ?? undefined,
     micSource: settings.micSource ?? undefined,
+    webcam: {
+      enabled: settings.webcamEnabled,
+      device: settings.webcamDevice,
+      width: settings.webcamWidth,
+      height: settings.webcamHeight,
+      fps: settings.webcamFps,
+      pip: {
+        corner: settings.pipCorner,
+        scale: settings.pipScale,
+        radius: settings.pipRadius,
+        borderWidth: settings.pipBorderWidth,
+        borderColor: settings.pipBorderColor,
+      },
+    },
   });
   if (cap.warnings.length) {
     res.warnings = [...cap.warnings, ...(res.warnings || [])];
@@ -1095,6 +1110,8 @@ ipcMain.handle('record:sources', async () => {
 });
 
 ipcMain.handle('record:windows', async () => availableWindows());
+
+ipcMain.handle('record:webcams', async () => listWebcamsSystem(runCaptureSync));
 
 ipcMain.handle('record:pickRegion', async () => openRegionPicker());
 

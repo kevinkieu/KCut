@@ -68,6 +68,30 @@ export interface RecorderSettings {
   desktopSource: string | null;
   micSource: string | null;
   capture: RecorderCaptureSettings;
+  webcamEnabled: boolean;
+  webcamDevice: string | null;
+  webcamWidth: number;
+  webcamHeight: number;
+  webcamFps: number;
+  pipCorner: 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+  pipScale: number;
+  pipRadius: number;
+  pipBorderWidth: number;
+  pipBorderColor: string;
+}
+
+export interface WebcamInfo {
+  path: string;
+  name: string;
+  captureCapable: boolean;
+}
+
+export interface WebcamPipConfig {
+  corner: 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+  scale: number;
+  radius: number;
+  borderWidth: number;
+  borderColor: string;
 }
 
 export interface AudioSourceInfo {
@@ -105,6 +129,9 @@ export interface RecorderResult {
   warnings: string[];
   error?: string;
   stderrTail?: string;
+  webcamPath?: string | null;
+  webcamOffsetMs?: number | null;
+  webcamPip?: WebcamPipConfig | null;
 }
 
 export interface KCutAPI {
@@ -157,6 +184,7 @@ export interface KCutAPI {
   recordSetSettings: (patch: Partial<RecorderSettings>) => Promise<RecorderSettings>;
   recordListSources: () => Promise<{ desktop: AudioSourceInfo[]; mic: AudioSourceInfo[] }>;
   recordListWindows: () => Promise<{ windows: WindowInfo[]; source: string }>;
+  recordListWebcams: () => Promise<WebcamInfo[]>;
   recordPickRegion: () => Promise<CaptureRect | null>;
   onRecordProgress: (cb: (p: RecorderProgress) => void) => () => void;
   onRecordState: (cb: (s: { recording: boolean; status: RecorderProgress | null }) => void) => () => void;

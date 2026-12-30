@@ -549,9 +549,18 @@ export class Editor {
   /**
    * Adds a recording to the bin and places it on the timeline: full video on V1
    * with game audio (stream 0) and mic audio (stream 1) on A1 as separate clips.
+   * When a webcam file is provided, it is placed on V2 at the screen clip start
+   * plus the measured offset, scaled/corner-anchored as a rounded PiP with muted audio.
    */
-  async importRecordingToTimeline(filePath: string): Promise<boolean> {
+  async importRecordingToTimeline(
+    filePath: string,
+    webcam?: { path?: string | null; offsetMs?: number | null; pip?: P.WebcamPipConfig | null },
+  ): Promise<boolean> {
     if (!filePath) return false;
+    const camPath = webcam?.path || '';
+    if (camPath && !this.project.media.some((m) => m.path === camPath)) {
+      await this.importMediaPaths([camPath]);
+    }
     let mediaId = this.project.media.find((m) => m.path === filePath)?.id ?? '';
     if (!mediaId) {
       await this.importMediaPaths([filePath]);
@@ -595,9 +604,48 @@ export class Editor {
         audioAdded = true;
       }
     }
+    let webcamAdded = false;
+    if (camPath) {
+      const camMedia = next.media.find((m) => m.path === camPath);
+      const v2 = P.getTrack(next, 'V2') ?? next.tracks.find((t) => t.kind === 'video' && t.id !== v1.id);
+      if (camMedia && v2 && !v2.locked) {
+        const pip = webcam?.pip ?? {
+          corner: 'bottom-right' as P.PipCorner,
+          scale: 0.28,
+          radius: 24,
+          borderWidth: 3,
+          borderColor: '#ffffff',
+        };
+        const offsetMs = Number(webcam?.offsetMs) || 0;
+        const camDur = Math.max(P.MIN_CLIP_DURATION, camMedia.duration);
+        const desired = P.webcamTimelineStart(start, offsetMs);
+        const camStart = P.findFreeStart(next, v2.id, desired, camDur);
+        const overrides = P.webcamClipOverrides(camMedia, {
+          screenStart: start,
+          offsetMs,
+          canvas: next.canvas,
+          pip,
+        });
+        const camDraft = P.defaultClip(camMedia, v2.id, camStart, {
+          ...overrides,
+          start: camStart,
+          duration: camDur,
+          sourceIn: 0,
+          sourceOut: camDur,
+        });
+        const camRes = P.addClip(next, camDraft);
+        if (camRes.ok) {
+          next = camRes.project;
+          webcamAdded = true;
+        }
+      }
+    }
     this.applyProject(next);
     this.selectedClipId = vRes.clipId ?? vDraft.id;
-    this.toast(audioAdded ? 'Đã đưa vào timeline: video V1 + tiếng game + micro (A1)' : 'Đã đưa vào timeline: video V1');
+    const parts = ['video V1'];
+    if (audioAdded) parts.push('tiếng game + micro (A1)');
+    if (webcamAdded) parts.push('webcam (V2)');
+    this.toast(`Đã đưa vào timeline: ${parts.join(' + ')}`);
     return true;
   }
 

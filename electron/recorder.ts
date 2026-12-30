@@ -6,12 +6,22 @@ import {
   spawnSync,
   type ChildProcess,
 } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { PipCorner, WebcamPipConfig } from '../src/lib/project';
 
 export type RecorderFps = 30 | 60;
 export type RecorderBitrate = 8 | 12 | 20;
+
+export interface WebcamStartOptions {
+  enabled: boolean;
+  device: string | null;
+  width: number;
+  height: number;
+  fps: number;
+  pip: WebcamPipConfig;
+}
 
 export interface RecorderOptions {
   display: string;
@@ -28,6 +38,8 @@ export interface RecorderOptions {
   desktopSource?: string;
   micSource?: string;
   encoder: 'h264_vaapi' | 'libx264';
+  /** Optional synchronized webcam PiP recording. */
+  webcam?: WebcamStartOptions;
 }
 
 export interface RecorderProgress {
@@ -52,6 +64,12 @@ export interface RecorderFinal {
   warnings: string[];
   error?: string;
   stderrTail?: string;
+  /** Webcam PiP output (remuxed MP4, or MKV fallback) when webcam recording started. */
+  webcamPath?: string | null;
+  /** Measured start-time offset between screen and webcam FFmpeg processes (ms). */
+  webcamOffsetMs?: number | null;
+  /** PiP settings used for this recording (for timeline import). */
+  webcamPip?: WebcamPipConfig | null;
 }
 
 export interface AudioSources {
@@ -95,7 +113,30 @@ export interface RecorderSettings {
   desktopSource: string | null;
   micSource: string | null;
   capture: RecorderCaptureSettings;
+  webcamEnabled: boolean;
+  webcamDevice: string | null;
+  webcamWidth: number;
+  webcamHeight: number;
+  webcamFps: number;
+  pipCorner: PipCorner;
+  pipScale: number;
+  pipRadius: number;
+  pipBorderWidth: number;
+  pipBorderColor: string;
 }
+
+export const WEBCAM_DEFAULTS = {
+  webcamEnabled: false,
+  webcamDevice: null as string | null,
+  webcamWidth: 1280,
+  webcamHeight: 720,
+  webcamFps: 30,
+  pipCorner: 'bottom-right' as PipCorner,
+  pipScale: 0.28,
+  pipRadius: 24,
+  pipBorderWidth: 3,
+  pipBorderColor: '#ffffff',
+};
 
 export const DEFAULT_RECORDER_SETTINGS: RecorderSettings = {
   fps: 60,
@@ -105,6 +146,7 @@ export const DEFAULT_RECORDER_SETTINGS: RecorderSettings = {
   desktopSource: null,
   micSource: null,
   capture: { mode: 'full', region: null, windowId: null, windowTitle: null, windowRect: null },
+  ...WEBCAM_DEFAULTS,
 };
 
 function normalizeRect(raw: any): CaptureRect | null {
@@ -127,6 +169,22 @@ export function normalizeRecorderSettings(raw: any): RecorderSettings {
   const region = normalizeRect(cap.region);
   const windowRect = normalizeRect(cap.windowRect);
   const strOrNull = (v: any) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const numIn = (v: any, min: number, max: number, fallback: number) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+  const evenIn = (v: any, min: number, max: number, fallback: number) => {
+    const n = Math.floor(numIn(v, min, max, fallback));
+    return n % 2 === 0 ? n : n - 1;
+  };
+  const corner: PipCorner =
+    r.pipCorner === 'bottom-left' || r.pipCorner === 'top-right' || r.pipCorner === 'top-left' || r.pipCorner === 'bottom-right'
+      ? r.pipCorner
+      : WEBCAM_DEFAULTS.pipCorner;
+  const hex = typeof r.pipBorderColor === 'string' && /^#?[0-9a-fA-F]{6}$/.test(r.pipBorderColor.trim())
+    ? `#${r.pipBorderColor.trim().replace(/^#/, '').toLowerCase()}`
+    : WEBCAM_DEFAULTS.pipBorderColor;
   return {
     fps: r.fps === 30 ? 30 : 60,
     bitrateMbps: r.bitrateMbps === 8 || r.bitrateMbps === 20 ? r.bitrateMbps : 12,
@@ -141,6 +199,16 @@ export function normalizeRecorderSettings(raw: any): RecorderSettings {
       windowTitle: strOrNull(cap.windowTitle),
       windowRect,
     },
+    webcamEnabled: r.webcamEnabled === true,
+    webcamDevice: strOrNull(r.webcamDevice),
+    webcamWidth: evenIn(r.webcamWidth, 320, 3840, WEBCAM_DEFAULTS.webcamWidth),
+    webcamHeight: evenIn(r.webcamHeight, 240, 2160, WEBCAM_DEFAULTS.webcamHeight),
+    webcamFps: Math.round(numIn(r.webcamFps, 10, 60, WEBCAM_DEFAULTS.webcamFps)),
+    pipCorner: corner,
+    pipScale: Math.round(numIn(r.pipScale, 0.1, 0.6, WEBCAM_DEFAULTS.pipScale) * 1000) / 1000,
+    pipRadius: Math.round(numIn(r.pipRadius, 0, 200, WEBCAM_DEFAULTS.pipRadius)),
+    pipBorderWidth: Math.round(numIn(r.pipBorderWidth, 0, 20, WEBCAM_DEFAULTS.pipBorderWidth)),
+    pipBorderColor: hex,
   };
 }
 
@@ -289,6 +357,116 @@ export function listPactlSources(run: (cmd: string, args: string[]) => string): 
   } catch {
     return [];
   }
+}
+
+export interface WebcamInfo {
+  path: string;
+  name: string;
+  captureCapable: boolean;
+}
+
+/** Parses `v4l2-ctl --list-devices` output into device paths with names. */
+export function parseV4l2ListDevices(out: string): WebcamInfo[] {
+  const res: WebcamInfo[] = [];
+  let name = '';
+  for (const rawLine of out.split('\n')) {
+    if (!rawLine.trim()) continue;
+    const line = rawLine.replace(/\r$/, '');
+    if (/^\s/.test(line)) {
+      const m = line.trim().match(/^(\/dev\/video\d+)$/);
+      if (m && name) res.push({ path: m[1], name, captureCapable: true });
+    } else {
+      // "Device name (platform:driver):" — strip trailing colon and driver suffix.
+      name = line.replace(/:\s*$/, '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+    }
+  }
+  return res;
+}
+
+/** Builds webcam entries from sysfs data (/sys/class/video4linux/videoN/{name,index}). */
+export function parseSysfsWebcams(entries: { node: string; name: string; index?: string }[]): WebcamInfo[] {
+  const res: WebcamInfo[] = [];
+  for (const e of entries) {
+    const node = e.node.startsWith('/dev/') ? e.node : `/dev/${e.node}`;
+    const idx = e.index !== undefined && e.index !== '' ? Number(e.index) : NaN;
+    // index 0 is the capture node; higher indexes are metadata/other nodes (best effort).
+    const captureCapable = !Number.isFinite(idx) || idx === 0;
+    res.push({ path: node, name: e.name.trim() || path.basename(node), captureCapable });
+  }
+  return res;
+}
+
+/** Lists /dev/video* webcams with names: v4l2-ctl if present, else /sys/class/video4linux. */
+export function listWebcamsSystem(run: (cmd: string, args: string[]) => string): WebcamInfo[] {
+  let listed: WebcamInfo[] = [];
+  try {
+    listed = parseV4l2ListDevices(run('v4l2-ctl', ['--list-devices']));
+  } catch {}
+  if (!listed.length) {
+    try {
+      const dir = '/sys/class/video4linux';
+      if (existsSync(dir)) {
+        const entries: { node: string; name: string; index?: string }[] = [];
+        for (const node of readdirSync(dir).sort()) {
+          if (!/^video\d+$/.test(node)) continue;
+          const base = path.join(dir, node);
+          const read = (f: string) => {
+            try {
+              return readFileSync(path.join(base, f), 'utf8').trim();
+            } catch {
+              return '';
+            }
+          };
+          entries.push({ node, name: read('name'), index: read('index') });
+        }
+        listed = parseSysfsWebcams(entries);
+      }
+    } catch {}
+  }
+  // Best effort: keep capture-capable nodes; drop duplicates by path.
+  const seen = new Set<string>();
+  const out: WebcamInfo[] = [];
+  for (const w of listed) {
+    if (!w.captureCapable || seen.has(w.path)) continue;
+    seen.add(w.path);
+    out.push(w);
+  }
+  return out;
+}
+
+export interface WebcamCaptureOptions {
+  device: string;
+  width: number;
+  height: number;
+  fps: number;
+  outputPath: string;
+  /** Test hook (KCUT_TEST_WEBCAM_SOURCE): lavfi spec (e.g. "lavfi:testsrc2=...") or a file path to loop. */
+  testSource?: string | null;
+}
+
+/** Builds the FFmpeg argument list for the parallel webcam capture (MKV, no audio). */
+export function buildWebcamArgs(opts: WebcamCaptureOptions): string[] {
+  const w = evenDim(opts.width);
+  const h = evenDim(opts.height);
+  const fps = Math.max(1, Math.round(Number(opts.fps) || 30));
+  const args: string[] = ['-hide_banner', '-y'];
+  const src = (opts.testSource || '').trim();
+  if (src) {
+    if (src.startsWith('lavfi:')) {
+      args.push('-re', '-f', 'lavfi', '-i', src.slice('lavfi:'.length));
+    } else if (src === 'testsrc' || src === 'testsrc2' || src.includes('=')) {
+      args.push('-re', '-f', 'lavfi', '-i', `testsrc2=size=${w}x${h}:rate=${fps}`);
+    } else {
+      args.push('-stream_loop', '-1', '-re', '-i', src);
+    }
+  } else {
+    args.push('-f', 'v4l2', '-framerate', String(fps), '-video_size', `${w}x${h}`, '-i', opts.device);
+  }
+  args.push('-map', '0:v:0', '-an');
+  args.push('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p');
+  args.push('-b:v', '4M', '-maxrate', '4M', '-bufsize', '8M', '-g', String(fps * 2));
+  args.push('-f', 'matroska', opts.outputPath);
+  return args;
 }
 
 export interface SourceSelectionInput {
@@ -591,11 +769,18 @@ export class Recorder {
   private emitTimer: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private exitHandlers = new Map<ChildProcess, (code: number | null) => void>();
+  private webcamProc: ChildProcess | null = null;
+  private webcamMkvPath = '';
+  private webcamStderr = '';
+  private webcamOffsetMs: number | null = null;
+  private webcamPip: WebcamPipConfig | null = null;
+  private webcamStarted = false;
+  private webcamClosed: Promise<void> | null = null;
 
   constructor(private deps: RecorderDeps, private onProgress: (p: RecorderProgress) => void) {}
 
   get active(): boolean {
-    return Boolean(this.proc) || this.stopping;
+    return Boolean(this.proc) || Boolean(this.webcamProc) || this.stopping;
   }
 
   status(): RecorderProgress | null {
@@ -617,9 +802,10 @@ export class Recorder {
   }
 
   /** Runs FFmpeg; resolves with initial stderr if it fails during init (detect vaapi problems), or null if it keeps running. */
-  private launch(opts: RecorderOptions, outputPath: string): Promise<{ proc: ChildProcess; initError: string | null }> {
+  private launch(opts: RecorderOptions, outputPath: string): Promise<{ proc: ChildProcess; initError: string | null; spawnAt: number }> {
     return new Promise((resolve, reject) => {
       let proc: ChildProcess;
+      const spawnAt = performance.now();
       try {
         proc = spawn(this.deps.ffmpeg, buildRecorderArgs(opts, outputPath), {
           stdio: ['pipe', 'ignore', 'pipe'],
@@ -634,7 +820,7 @@ export class Recorder {
       const finishInitOk = () => {
         if (settled) return;
         settled = true;
-        resolve({ proc, initError: null });
+        resolve({ proc, initError: null, spawnAt });
       };
       // If not exited within 1.2s it's recording; vaapi init failures happen in the first frames.
       const initTimer = setTimeout(finishInitOk, 1200);
@@ -658,16 +844,68 @@ export class Recorder {
         clearTimeout(initTimer);
         if (!settled) {
           settled = true;
-          resolve({ proc, initError: buf + `\nexit=${code}` });
+          resolve({ proc, initError: buf + `\nexit=${code}`, spawnAt });
           return;
         }
         if (this.proc === proc && this.resolveStop) {
           const r = this.resolveStop;
           this.resolveStop = null;
           r(this.buildFinal(code, true));
+        } else if (this.proc === proc && this.webcamProc) {
+          // Screen process died unexpectedly: do not leave the webcam FFmpeg orphaned.
+          try { this.webcamProc.stdin?.write('q'); } catch {}
+          try { this.webcamProc.kill('SIGTERM'); } catch {}
         }
       });
       proc.on('close', (code) => this.exitHandlers.get(proc)?.(code));
+    });
+  }
+
+  /** Launches the parallel webcam FFmpeg process; resolves with init error if it dies early. */
+  private launchWebcam(args: string[], outputPath: string): Promise<{ proc: ChildProcess; initError: string | null; spawnAt: number }> {
+    return new Promise((resolve, reject) => {
+      let proc: ChildProcess;
+      const spawnAt = performance.now();
+      try {
+        proc = spawn(this.deps.ffmpeg, args, {
+          stdio: ['pipe', 'ignore', 'pipe'],
+          env: this.deps.env,
+        });
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      let settled = false;
+      let buf = '';
+      const finishInitOk = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ proc, initError: null, spawnAt });
+      };
+      const initTimer = setTimeout(finishInitOk, 1200);
+      proc.stderr?.on('data', (d) => {
+        const s = d.toString();
+        buf += s;
+        this.webcamStderr = (this.webcamStderr + s).slice(-8000);
+        if (!settled && buf.length > 0 && /\b(Output #0|Press \[q\]|frame=\s*\d+)/.test(buf)) {
+          clearTimeout(initTimer);
+          finishInitOk();
+        }
+      });
+      proc.on('error', (err) => {
+        clearTimeout(initTimer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      proc.on('close', (code) => {
+        clearTimeout(initTimer);
+        if (!settled) {
+          settled = true;
+          resolve({ proc, initError: buf + `\nexit=${code}`, spawnAt });
+        }
+      });
     });
   }
 
@@ -720,8 +958,15 @@ export class Recorder {
     this.stopping = false;
     this.descending = null;
     this.stopPromise = null;
+    this.webcamProc = null;
+    this.webcamMkvPath = '';
+    this.webcamStderr = '';
+    this.webcamOffsetMs = null;
+    this.webcamPip = null;
+    this.webcamStarted = false;
+    this.webcamClosed = null;
 
-    let launched: { proc: ChildProcess; initError: string | null };
+    let launched: { proc: ChildProcess; initError: string | null; spawnAt: number };
     try {
       launched = await this.launch(opts, outputPath);
     } catch (err) {
@@ -748,6 +993,61 @@ export class Recorder {
     this.proc = launched.proc;
     this.startedAt = Date.now();
     this.started = true;
+
+    // Parallel webcam capture: same start/stop lifecycle, failures never abort screen recording.
+    const camCfg = rawOpts.webcam;
+    if (camCfg && camCfg.enabled) {
+      this.webcamPip = camCfg.pip;
+      const testSource = (this.deps.env.KCUT_TEST_WEBCAM_SOURCE || '').trim() || null;
+      let device = (camCfg.device || '').trim();
+      if (!testSource && !device) {
+        const cams = listWebcamsSystem(runCapture);
+        device = cams[0]?.path || '';
+        if (!device) warnings.push('Không thấy webcam — chỉ ghi màn hình.');
+      }
+      if (testSource || device) {
+        const camMkv = path.join(this.deps.videosDir, `webcam-${ts}.mkv`);
+        const camArgs = buildWebcamArgs({
+          device: device || '/dev/video0',
+          width: camCfg.width,
+          height: camCfg.height,
+          fps: camCfg.fps,
+          outputPath: camMkv,
+          testSource,
+        });
+        let camLaunched: { proc: ChildProcess; initError: string | null; spawnAt: number } | null = null;
+        try {
+          camLaunched = await this.launchWebcam(camArgs, camMkv);
+        } catch {
+          camLaunched = null;
+        }
+        if (!camLaunched || camLaunched.initError) {
+          if (camLaunched) {
+            try { camLaunched.proc.kill('SIGKILL'); } catch {}
+          }
+          try { rmSync(camMkv, { force: true }); } catch {}
+          warnings.push('Không ghi được webcam — chỉ ghi màn hình.');
+        } else {
+          const camProc = camLaunched.proc;
+          this.webcamProc = camProc;
+          this.webcamMkvPath = camMkv;
+          this.webcamOffsetMs = Math.round(camLaunched.spawnAt - launched.spawnAt);
+          this.webcamStarted = true;
+          this.webcamClosed = new Promise<void>((resolveClose) => {
+            camProc.once('close', (code) => {
+              if (this.webcamProc === camProc) {
+                if (!this.stopping && code !== 0) {
+                  warnings.push('Webcam dừng sớm — phần còn lại chỉ ghi màn hình.');
+                }
+                this.webcamProc = null;
+              }
+              resolveClose();
+            });
+          });
+        }
+      }
+    }
+
     this.emitTimer = setInterval(() => this.emit(), 500);
     this.emit();
     return {
@@ -759,18 +1059,35 @@ export class Recorder {
       sizeBytes: 0,
       encoder: opts.encoder,
       warnings,
+      webcamPath: null,
+      webcamOffsetMs: this.webcamStarted ? this.webcamOffsetMs : null,
+      webcamPip: this.webcamPip,
     };
   }
 
   private failStart(error: string, stderrTail?: string): RecorderFinal {
     const tail = (stderrTail ?? this.stderr).split('\n').slice(-25).join('\n');
     try { this.proc?.kill('SIGKILL'); } catch {}
+    try { this.webcamProc?.kill('SIGKILL'); } catch {}
+    this.webcamProc = null;
     if (this.outputPath) {
       try { rmSync(this.outputPath, { force: true }); } catch {}
+    }
+    if (this.webcamMkvPath) {
+      try { rmSync(this.webcamMkvPath, { force: true }); } catch {}
     }
     this.proc = null;
     this.opts = null;
     return { ok: false, outputPath: '', mkvPath: '', remuxed: false, duration: 0, sizeBytes: 0, encoder: 'h264_vaapi', warnings: this.warnings.slice(), error, stderrTail: tail };
+  }
+
+  private terminateProcess(proc: ChildProcess) {
+    try { proc.stdin?.write('q'); } catch {}
+    const term = setTimeout(() => { try { proc.kill('SIGTERM'); } catch {} }, 4000);
+    const kill = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 7000);
+    if (typeof term.unref === 'function') term.unref();
+    if (typeof kill.unref === 'function') kill.unref();
+    proc.once('close', () => { clearTimeout(term); clearTimeout(kill); });
   }
 
   async stop(): Promise<RecorderFinal> {
@@ -778,26 +1095,56 @@ export class Recorder {
     if (!this.proc) return this.descending ?? { ok: false, outputPath: '', mkvPath: '', remuxed: false, duration: 0, sizeBytes: 0, encoder: 'h264_vaapi', warnings: [], error: 'Không có bản ghi đang chạy.' };
     this.stopping = true;
     const proc = this.proc;
+    const camProc = this.webcamProc;
     this.stopPromise = new Promise<RecorderFinal>((resolve) => {
       this.resolveStop = resolve;
     });
-    try {
-      proc.stdin?.write('q');
-    } catch {}
-    const term = setTimeout(() => { try { proc.kill('SIGTERM'); } catch {} }, 4000);
-    const kill = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, 7000);
-    if (typeof term.unref === 'function') term.unref();
-    if (typeof kill.unref === 'function') kill.unref();
-    proc.once('close', () => { clearTimeout(term); clearTimeout(kill); });
+    this.terminateProcess(proc);
+    if (camProc) this.terminateProcess(camProc);
     const final = await this.stopPromise;
+    if (this.webcamClosed) {
+      try { await this.webcamClosed; } catch {}
+    }
     this.proc = null;
     if (this.emitTimer) { clearInterval(this.emitTimer); this.emitTimer = null; }
     this.stopPromise = null;
     this.opts = null;
     this.stopping = false;
-    this.descending = final;
+    const withCam = this.finalizeWebcam(final);
+    this.descending = withCam;
     this.emit();
-    return final;
+    return withCam;
+  }
+
+  /** Remuxes the webcam MKV to MP4 (same copy flags as the screen file) and attaches it to the result. */
+  private finalizeWebcam(final: RecorderFinal): RecorderFinal {
+    const base = {
+      ...final,
+      webcamOffsetMs: this.webcamStarted ? this.webcamOffsetMs : null,
+      webcamPip: this.webcamPip,
+    };
+    if (!final.ok || !this.webcamStarted || !this.webcamMkvPath || !existsSync(this.webcamMkvPath)) {
+      return { ...base, webcamPath: null };
+    }
+    const mkvPath = this.webcamMkvPath;
+    const sizeBytes = statSync(mkvPath).size;
+    if (!sizeBytes) return { ...base, webcamPath: null };
+    const mp4Path = mkvPath.replace(/\.mkv$/i, '.mp4');
+    const ffArgs = ['-hide_banner', '-nostdin', '-y', '-i', mkvPath, '-map', '0:v:0', '-c:v', 'copy', '-movflags', '+faststart', mp4Path];
+    let webcamPath = mkvPath;
+    const warnings = base.warnings.slice();
+    try {
+      const r = spawnSync(this.deps.ffmpeg, ffArgs, { encoding: 'utf8', env: this.deps.env, timeout: 60000 });
+      if (r.status === 0 && existsSync(mp4Path) && statSync(mp4Path).size > 0) {
+        webcamPath = mp4Path;
+      } else {
+        try { rmSync(mp4Path, { force: true }); } catch {}
+        warnings.push('Không chuyển được webcam sang MP4 — giữ lại tệp MKV.');
+      }
+    } catch {
+      warnings.push('Không chuyển được webcam sang MP4 — giữ lại tệp MKV.');
+    }
+    return { ...base, webcamPath, warnings };
   }
 
   private buildFinal(code: number | null, expected = true): RecorderFinal {
@@ -855,6 +1202,8 @@ export class Recorder {
   killNow(): void {
     if (this.emitTimer) { clearInterval(this.emitTimer); this.emitTimer = null; }
     try { this.proc?.kill('SIGKILL'); } catch {}
+    try { this.webcamProc?.kill('SIGKILL'); } catch {}
+    this.webcamProc = null;
   }
 }
 

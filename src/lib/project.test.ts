@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PIP_MARGIN,
+  pipPlacement,
+  webcamClipOverrides,
+  webcamTimelineStart,
   addClip,
   addMedia,
   clipAtTime,
@@ -939,5 +943,65 @@ describe('clip effects (crop, rotation, colour, rounded corners/border)', () => 
     const raw2 = JSON.parse(serializeProject(p));
     raw2.clips[0].borderColor = 123;
     expect(() => deserializeProject(raw2)).toThrow(/borderColor/);
+  });
+});
+
+describe('webcam PiP placement math', () => {
+  const canvas = { width: 1920, height: 1080 };
+
+  it('anchors a scaled 16:9 PiP in each corner with margin', () => {
+    const br = pipPlacement(canvas, { corner: 'bottom-right', scale: 0.28, margin: PIP_MARGIN });
+    // 1920*0.28=537.6 -> 538; 1080*0.28=302.4 -> 302
+    expect(br).toEqual({ width: 538, height: 302, x: 659, y: 357 });
+    const bl = pipPlacement(canvas, { corner: 'bottom-left', scale: 0.28, margin: PIP_MARGIN });
+    expect(bl).toEqual({ width: 538, height: 302, x: -659, y: 357 });
+    const tr = pipPlacement(canvas, { corner: 'top-right', scale: 0.28, margin: PIP_MARGIN });
+    expect(tr).toEqual({ width: 538, height: 302, x: 659, y: -357 });
+    const tl = pipPlacement(canvas, { corner: 'top-left', scale: 0.28, margin: PIP_MARGIN });
+    expect(tl).toEqual({ width: 538, height: 302, x: -659, y: -357 });
+  });
+
+  it('respects custom margin and keeps even sizes / source aspect', () => {
+    const p = pipPlacement(canvas, { corner: 'bottom-right', scale: 0.5, margin: 0 });
+    expect(p.width).toBe(960);
+    expect(p.height).toBe(540);
+    expect(p.x).toBe(480);
+    expect(p.y).toBe(270);
+    const portrait = pipPlacement(canvas, {
+      corner: 'top-left',
+      scale: 0.5,
+      margin: 20,
+      sourceWidth: 720,
+      sourceHeight: 1280,
+    });
+    expect(portrait.width % 2).toBe(0);
+    expect(portrait.height % 2).toBe(0);
+    expect(portrait.width).toBeLessThan(portrait.height);
+  });
+
+  it('applies the measured offset to the webcam clip start', () => {
+    expect(webcamTimelineStart(10, 0)).toBe(10);
+    expect(webcamTimelineStart(10, 250)).toBe(10.25);
+    expect(webcamTimelineStart(10, -1500)).toBe(8.5);
+    expect(webcamTimelineStart(0, -200)).toBe(0);
+  });
+
+  it('builds muted V2 PiP clip overrides with rounded corners and border', () => {
+    const media = { width: 1280, height: 720, duration: 4 };
+    const ov = webcamClipOverrides(media, {
+      screenStart: 2,
+      offsetMs: 120,
+      canvas,
+      pip: { corner: 'bottom-right', scale: 0.28, radius: 24, borderWidth: 3, borderColor: '#ffffff' },
+    });
+    expect(ov.start).toBe(2.12);
+    expect(ov.duration).toBe(4);
+    expect(ov.volume).toBe(0);
+    expect(ov.scale).toBe(0.28);
+    expect(ov.x).toBe(659);
+    expect(ov.y).toBe(357);
+    expect(ov.cornerRadius).toBe(24);
+    expect(ov.borderWidth).toBe(3);
+    expect(ov.borderColor).toBe('#ffffff');
   });
 });

@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  WEBCAM_DEFAULTS,
   buildRecorderArgs,
+  buildWebcamArgs,
+  parseSysfsWebcams,
+  parseV4l2ListDevices,
   clampCaptureRect,
   displayInput,
   evenDim,
@@ -80,6 +84,166 @@ describe('recorder buildRecorderArgs', () => {
     expect(evenDim(1080)).toBe(1080);
     const s = buildRecorderArgs({ ...base, width: 1365, height: 767 }, '/tmp/e.mkv').join(' ');
     expect(s).toContain('-video_size 1364x766');
+  });
+});
+
+describe('recorder webcam settings', () => {
+  it('has webcam PiP defaults and keeps old settings files backward compatible', () => {
+    const s = normalizeRecorderSettings(null);
+    expect(s).toMatchObject({
+      webcamEnabled: false,
+      webcamDevice: null,
+      webcamWidth: 1280,
+      webcamHeight: 720,
+      webcamFps: 30,
+      pipCorner: 'bottom-right',
+      pipScale: 0.28,
+      pipRadius: 24,
+      pipBorderWidth: 3,
+      pipBorderColor: '#ffffff',
+    });
+    // A legacy file without webcam keys still loads with defaults.
+    const legacy = normalizeRecorderSettings({ fps: 30, bitrateMbps: 8, desktopAudio: false, micAudio: true });
+    expect(legacy.webcamEnabled).toBe(false);
+    expect(legacy.pipCorner).toBe('bottom-right');
+    expect(legacy.webcamWidth).toBe(WEBCAM_DEFAULTS.webcamWidth);
+  });
+
+  it('normalizes invalid webcam values back to safe defaults', () => {
+    const s = normalizeRecorderSettings({
+      webcamEnabled: 'yes',
+      webcamDevice: '  ',
+      webcamWidth: 1279,
+      webcamHeight: 721,
+      webcamFps: 999,
+      pipCorner: 'middle',
+      pipScale: 9,
+      pipRadius: -5,
+      pipBorderWidth: 99,
+      pipBorderColor: 'red',
+    });
+    expect(s.webcamEnabled).toBe(false);
+    expect(s.webcamDevice).toBeNull();
+    expect(s.webcamWidth).toBe(1278);
+    expect(s.webcamHeight).toBe(720);
+    expect(s.webcamFps).toBe(60);
+    expect(s.pipCorner).toBe('bottom-right');
+    expect(s.pipScale).toBe(0.6);
+    expect(s.pipRadius).toBe(0);
+    expect(s.pipBorderWidth).toBe(20);
+    expect(s.pipBorderColor).toBe('#ffffff');
+  });
+
+  it('round-trips webcam fields through recorder-settings.json', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'kcut-rec-cam-'));
+    try {
+      const file = recorderSettingsPath(dir);
+      const base = normalizeRecorderSettings({});
+      const saved = writeRecorderSettings(file, {
+        ...base,
+        webcamEnabled: true,
+        webcamDevice: '/dev/video2',
+        webcamWidth: 640,
+        webcamHeight: 480,
+        webcamFps: 15,
+        pipCorner: 'top-left',
+        pipScale: 0.35,
+        pipRadius: 40,
+        pipBorderWidth: 4,
+        pipBorderColor: '#FFCC00',
+      });
+      expect(saved).toMatchObject({
+        webcamEnabled: true,
+        webcamDevice: '/dev/video2',
+        webcamWidth: 640,
+        webcamHeight: 480,
+        webcamFps: 15,
+        pipCorner: 'top-left',
+        pipScale: 0.35,
+        pipRadius: 40,
+        pipBorderWidth: 4,
+        pipBorderColor: '#ffcc00',
+      });
+      const back = readRecorderSettings(file);
+      expect(back).toEqual(saved);
+      const patched = mergeRecorderSettings(back, { pipCorner: 'bottom-left', webcamDevice: null });
+      expect(patched.pipCorner).toBe('bottom-left');
+      expect(patched.webcamDevice).toBeNull();
+      expect(patched.webcamEnabled).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lists webcams from v4l2-ctl output and sysfs entries (capture-capable only)', () => {
+    const out = [
+      'Integrated Camera (platform:usb-0000:00:14.0-1):',
+      '\t/dev/video0',
+      '\t/dev/video1',
+      '',
+      'USB2.0 PC CAMERA (usb-xhci_hcd-2):',
+      '\t/dev/video2',
+    ].join('\n');
+    const parsed = parseV4l2ListDevices(out);
+    expect(parsed).toHaveLength(3);
+    expect(parsed[0]).toEqual({ path: '/dev/video0', name: 'Integrated Camera', captureCapable: true });
+    expect(parsed[2]).toMatchObject({ path: '/dev/video2', name: 'USB2.0 PC CAMERA' });
+
+    const sys = parseSysfsWebcams([
+      { node: 'video0', name: 'Integrated Camera', index: '0' },
+      { node: 'video1', name: 'Integrated Camera', index: '1' },
+      { node: 'video2', name: 'USB Camera' },
+    ]);
+    expect(sys.filter((w) => w.captureCapable).map((w) => w.path)).toEqual(['/dev/video0', '/dev/video2']);
+    expect(sys[1].captureCapable).toBe(false);
+  });
+});
+
+describe('recorder webcam args', () => {
+  it('builds a v4l2 capture pipeline to MKV with even dimensions', () => {
+    const args = buildWebcamArgs({
+      device: '/dev/video0',
+      width: 1281,
+      height: 721,
+      fps: 30,
+      outputPath: '/tmp/cam.mkv',
+    });
+    const s = args.join(' ');
+    expect(s).toContain('-f v4l2 -framerate 30 -video_size 1280x720 -i /dev/video0');
+    expect(s).toContain('-map 0:v:0 -an');
+    expect(s).toContain('-c:v libx264 -preset veryfast -pix_fmt yuv420p');
+    expect(s).toContain('-f matroska /tmp/cam.mkv');
+  });
+
+  it('uses the synthetic test source hook instead of a device when set', () => {
+    const lavfi = buildWebcamArgs({
+      device: '/dev/video0',
+      width: 1280,
+      height: 720,
+      fps: 30,
+      outputPath: '/tmp/cam.mkv',
+      testSource: 'lavfi:testsrc2=size=1280x720:rate=30',
+    }).join(' ');
+    expect(lavfi).toContain('-re -f lavfi -i testsrc2=size=1280x720:rate=30');
+    expect(lavfi).not.toContain('v4l2');
+    const keyword = buildWebcamArgs({
+      device: '/dev/video0',
+      width: 640,
+      height: 480,
+      fps: 15,
+      outputPath: '/tmp/cam.mkv',
+      testSource: 'testsrc',
+    }).join(' ');
+    expect(keyword).toContain('-re -f lavfi -i testsrc2=size=640x480:rate=15');
+    const file = buildWebcamArgs({
+      device: '/dev/video0',
+      width: 1280,
+      height: 720,
+      fps: 30,
+      outputPath: '/tmp/cam.mkv',
+      testSource: '/tmp/sample.mp4',
+    }).join(' ');
+    expect(file).toContain('-stream_loop -1 -re -i /tmp/sample.mp4');
   });
 });
 
@@ -247,6 +411,7 @@ describe('recorder shared settings persistence', () => {
       const file = recorderSettingsPath(dir);
       expect(file.endsWith('recorder-settings.json')).toBe(true);
       const saved = writeRecorderSettings(file, {
+        ...normalizeRecorderSettings({}),
         fps: 30,
         bitrateMbps: 8,
         desktopAudio: false,

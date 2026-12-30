@@ -9,6 +9,7 @@
     RecorderProgress,
     RecorderResult,
     RecorderSettings,
+    WebcamInfo,
     WindowInfo,
   } from '../global';
 
@@ -31,6 +32,14 @@
   let windows = $state<WindowInfo[]>([]);
   let winSource = $state("");
   let picking = $state(false);
+  let webcams = $state<WebcamInfo[]>([]);
+  let webcamEnabled = $state(false);
+  let webcamDevice = $state("");
+  let pipCorner = $state<'bottom-right' | 'bottom-left' | 'top-right' | 'top-left'>('bottom-right');
+  let pipScalePct = $state(28);
+  let pipRadius = $state(24);
+  let pipBorderWidth = $state(3);
+  let pipBorderColor = $state('#ffffff');
 
   let recording = $state(false);
   let starting = $state(false);
@@ -74,6 +83,7 @@
     } catch {}
     await loadSettings();
     void loadSources();
+    void loadWebcams();
     if (captureMode === 'window') void loadWindows();
   });
 
@@ -97,7 +107,34 @@
       winId = s.capture?.windowId || "";
       winTitle = s.capture?.windowTitle || "";
       winRect = s.capture?.windowRect ? { ...s.capture.windowRect } : null;
+      webcamEnabled = s.webcamEnabled === true;
+      webcamDevice = s.webcamDevice || "";
+      pipCorner = s.pipCorner || 'bottom-right';
+      pipScalePct = Math.round((Number.isFinite(s.pipScale) ? s.pipScale : 0.28) * 100);
+      pipRadius = Number.isFinite(s.pipRadius) ? s.pipRadius : 24;
+      pipBorderWidth = Number.isFinite(s.pipBorderWidth) ? s.pipBorderWidth : 3;
+      pipBorderColor = s.pipBorderColor || '#ffffff';
     } catch {}
+  }
+
+  async function loadWebcams() {
+    try {
+      webcams = (await window.kcut.recordListWebcams()) || [];
+    } catch {
+      webcams = [];
+    }
+  }
+
+  async function saveWebcam() {
+    await savePatch({
+      webcamEnabled,
+      webcamDevice: webcamDevice || null,
+      pipCorner,
+      pipScale: Math.max(0.1, Math.min(0.6, pipScalePct / 100)),
+      pipRadius,
+      pipBorderWidth,
+      pipBorderColor,
+    });
   }
 
   async function loadSources() {
@@ -309,7 +346,9 @@
         last = res;
         warnings = res.warnings || [];
         encoder = res.encoder;
-        await editor.importMediaPaths([res.outputPath]);
+        const paths = [res.outputPath];
+        if (res.webcamPath) paths.push(res.webcamPath);
+        await editor.importMediaPaths(paths);
       } else {
         errorMsg = res.error || 'Dừng ghi thất bại.';
         stderrTail = res.stderrTail || '';
@@ -327,7 +366,11 @@
     if (!last || importing) return;
     importing = true;
     try {
-      await editor.importRecordingToTimeline(last.outputPath);
+      await editor.importRecordingToTimeline(last.outputPath, {
+        path: last.webcamPath || null,
+        offsetMs: last.webcamOffsetMs ?? null,
+        pip: last.webcamPip || null,
+      });
     } finally {
       importing = false;
     }
@@ -407,6 +450,51 @@
       {/each}
     </select>
   </div>
+  <div class="webcam-box">
+    <div class="checks">
+      <label><input type="checkbox" bind:checked={webcamEnabled} onchange={saveWebcam} disabled={recording} /> Quay webcam (ô mặt)</label>
+    </div>
+    {#if !webcams.length}
+      <div class="choice-summary">Không thấy webcam</div>
+    {:else}
+      <div class="field">
+        <label for="rec-webcam-dev">Thiết bị webcam</label>
+        <select id="rec-webcam-dev" bind:value={webcamDevice} onchange={saveWebcam} disabled={recording}>
+          <option value="">Tự động (webcam đầu tiên)</option>
+          {#if webcamDevice && !webcams.some((w) => w.path === webcamDevice)}
+            <option value={webcamDevice}>{webcamDevice} (không có sẵn)</option>
+          {/if}
+          {#each webcams as w (w.path)}
+            <option value={w.path}>{w.name} · {w.path}</option>
+          {/each}
+        </select>
+      </div>
+    {/if}
+    <div class="field">
+      <label for="rec-pip-corner">Góc ô mặt</label>
+      <select id="rec-pip-corner" bind:value={pipCorner} onchange={saveWebcam} disabled={recording}>
+        <option value="bottom-right">Dưới phải</option>
+        <option value="bottom-left">Dưới trái</option>
+        <option value="top-right">Trên phải</option>
+        <option value="top-left">Trên trái</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="rec-pip-scale">Kích thước ô mặt: {pipScalePct}%</label>
+      <input id="rec-pip-scale" type="range" min="10" max="50" step="1" bind:value={pipScalePct} oninput={saveWebcam} disabled={recording} />
+    </div>
+    <div class="grid2">
+      <div class="field">
+        <label for="rec-pip-radius">Bo góc: {pipRadius} px</label>
+        <input id="rec-pip-radius" type="range" min="0" max="100" step="1" bind:value={pipRadius} oninput={saveWebcam} disabled={recording} />
+      </div>
+      <div class="field">
+        <label for="rec-pip-border">Viền: {pipBorderWidth} px</label>
+        <input id="rec-pip-border" type="range" min="0" max="10" step="1" bind:value={pipBorderWidth} oninput={saveWebcam} disabled={recording} />
+      </div>
+    </div>
+  </div>
+
   <div class="field">
     <label for="rec-mic-dev">Micro</label>
     <select id="rec-mic-dev" bind:value={micSource} onchange={saveAudioDevices} disabled={recording}>
@@ -459,6 +547,9 @@
     <div class="result">
       <div class="result-title">Đã quay xong · {formatTime(last.duration, 1)} · {formatBytes(last.sizeBytes)}</div>
       <div class="out-path" title={last.outputPath}>{last.outputPath}</div>
+      {#if last.webcamPath}
+        <div class="out-path" title={last.webcamPath}>Webcam: {last.webcamPath}{#if last.webcamOffsetMs !== null && last.webcamOffsetMs !== undefined} · lệch {last.webcamOffsetMs} ms{/if}</div>
+      {/if}
       {#if last.warnings.length}
         {#each last.warnings as w (w)}
           <div class="warn-line">{w}</div>
@@ -537,6 +628,16 @@
   select:focus {
     outline: none;
     border-color: #3b82f6;
+  }
+  .webcam-box {
+    padding: 7px 8px;
+    border: 1px solid #232a33;
+    border-radius: 5px;
+    margin-bottom: 8px;
+  }
+  .webcam-box input[type='range'] {
+    accent-color: #3b82f6;
+    width: 100%;
   }
   .checks {
     display: flex;
