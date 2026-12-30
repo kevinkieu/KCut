@@ -3,6 +3,45 @@
 Electron + TypeScript + Svelte 5 video editor on Linux Mint.
 Preview uses Mediabunny + WebCodecs with WebGL2 compositing; timeline export and waveform peaks use native FFmpeg (`libx264` / `h264_vaapi`).
 
+## Tóm tắt tính năng
+
+KCut là trình dựng video nhẹ, chạy cục bộ trên Linux Mint:
+
+- **Thư viện media**: kéo thả hoặc chọn nhiều video/hình ảnh/âm thanh, tự tạo ảnh thu nhỏ, thanh sóng âm và tự gắn lại tệp bị di chuyển.
+- **Dòng thời gian 4 track**: T1 (chữ), V2 (lớp phủ), V1 (chính), A1 (âm thanh); kéo thả, cắt, chia, nhân bản, khóa/mute, bám dính và hoàn tác/làm lại (Ctrl+Z / Ctrl+Shift+Z).
+- **Xem trước WebGL2**: ghép lớp phủ theo độ mờ, tỉ lệ, vị trí; phát/đồng bộ âm thanh; tua chính xác từng khung hình.
+- **Phụ đề & chữ**: thêm clip chữ trên T1, nhập phụ đề `.srt`, xuất chữ cháy sẵn bằng libass với tiếng Việt đầy đủ dấu.
+- **Hiệu ứng**: tốc độ 0,5×–2× (xuất giữ cao độ), hiện dần/mờ dần, chuyển cảnh chéo giữa hai clip liền kề.
+- **Xuất video**: preset 1080p/720p, bộ mã hóa `libx264` hoặc `h264_vaapi`, thanh tiến trình, hủy ngang, kiểm tra lỗi trước khi xuất; lưu/mở dự án `.kcut.json` và tự lưu.
+
+## Cài đặt
+
+1. Tải tệp `.deb` từ mục **Releases** của kho `github.com/kevinkieu/KCut`.
+2. Cài đặt (cần quyền sudo):
+
+```bash
+sudo apt install ./kcut_*.deb
+```
+
+Gói `.deb` phụ thuộc vào gói hệ thống **`ffmpeg`** (cần `ffmpeg`, `ffprobe` cùng `libx264`/`libass`). Trên Linux Mint có thể cài trước bằng:
+
+```bash
+sudo apt install ffmpeg
+```
+
+3. Mở **KCut** từ Menu ứng dụng (hoặc chạy `kcut` trong terminal).
+
+KCut dò FFmpeg theo thứ tự: biến môi trường `KCUT_FFMPEG`/`KCUT_FFPROBE`, rồi bản mới hơn ở `~/.local/bin/ffmpeg` (nếu có), cuối cùng là `ffmpeg`/`ffprobe` trên `PATH`.
+
+## Build từ mã nguồn
+
+```bash
+npm install
+npm run pack       # tạo bản chạy thử ở release/linux-unpacked/
+npm run dist:deb   # tạo gói .deb ở release/
+scripts/install-shortcut.sh   # tùy chọn: tạo lối tắt người dùng cho bản unpacked
+```
+
 ## Run
 
 ```bash
@@ -16,8 +55,8 @@ npm run test:export  # headless end-to-end timeline export + ffprobe + frame che
 npm run smoke        # prototype sample export for libx264 + h264_vaapi, probe, extract frame
 ```
 
-FFmpeg: `KCUT_FFMPEG` overrides, default `~/.local/bin/ffmpeg`.
-FFprobe: `KCUT_FFPROBE` overrides, default `~/.local/bin/ffprobe`.
+FFmpeg: `KCUT_FFMPEG` overrides, then `~/.local/bin/ffmpeg` if present, otherwise `ffmpeg` on `PATH`.
+FFprobe: `KCUT_FFPROBE` overrides, then `~/.local/bin/ffprobe` if present, otherwise `ffprobe` on `PATH`.
 
 ## Features
 
@@ -112,4 +151,4 @@ FFprobe: `KCUT_FFPROBE` overrides, default `~/.local/bin/ffprobe`.
 - Project files store absolute media paths; missing files must be relinked manually (or auto-relinked by same filename in the project folder on open). Auto-relink is not attempted for autosave restore.
 - Export presets scale proportionally by width only (1920 or 1280); unusual portrait/aspect canvases produce correspondingly scaled even dimensions.
 - VAAPI path needs `LD_PRELOAD` of a newer libva (see `PROTOTYPE-REPORT.md`) due to the bundled FFmpeg build; availability depends on `/dev/dri/renderD128`.
-- No packaging, plugins, project effects or AI features.
+- No plugins, project effects or AI features.

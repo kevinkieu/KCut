@@ -22,8 +22,15 @@ import {
 } from './exportGraph';
 
 const isDev = process.env.KCUT_DEV === '1';
-const FFMPEG = process.env.KCUT_FFMPEG || path.join(process.env.HOME || '', '.local', 'bin', 'ffmpeg');
-const FFPROBE = process.env.KCUT_FFPROBE || path.join(process.env.HOME || '', '.local', 'bin', 'ffprobe');
+const LOCAL_BIN_DIR = path.join(os.homedir(), '.local', 'bin');
+const LOCAL_FFMPEG = path.join(LOCAL_BIN_DIR, 'ffmpeg');
+const LOCAL_FFPROBE = path.join(LOCAL_BIN_DIR, 'ffprobe');
+// Resolution order: explicit env override, owner's newer ~/.local/bin build, system PATH.
+const FFMPEG = process.env.KCUT_FFMPEG || (existsSync(LOCAL_FFMPEG) ? LOCAL_FFMPEG : 'ffmpeg');
+const FFPROBE = process.env.KCUT_FFPROBE || (existsSync(LOCAL_FFPROBE) ? LOCAL_FFPROBE : 'ffprobe');
+const ICON_PATH = app.isPackaged
+  ? path.join(process.resourcesPath, 'icons', '512x512.png')
+  : path.join(__dirname, '..', '..', '..', 'build', 'icons', '512x512.png');
 const DEFAULT_IMAGE_DURATION = 5;
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tif', 'tiff', 'avif']);
 const MEDIA_EXTENSIONS = [
@@ -35,9 +42,11 @@ const MEDIA_EXTENSIONS = [
 const FLATPAK_LIBVA =
   '/var/lib/flatpak/runtime/org.freedesktop.Platform/x86_64/26.08/55c0997eecae4eeeb6701b6f95c830388eee17280bb4d9e48f5e50368200188b/files/lib/x86_64-linux-gnu/libva.so.2';
 
-function ffmpegEnv() {
+// The newer ~/.local/bin static build needs a libva trampoline only for VAAPI;
+// system ffmpeg from PATH does not.
+function ffmpegEnv(bin: string = FFMPEG) {
   const env = { ...process.env };
-  if (existsSync(FLATPAK_LIBVA)) {
+  if (bin === LOCAL_FFMPEG && existsSync(FLATPAK_LIBVA)) {
     env.LD_PRELOAD = FLATPAK_LIBVA + (env.LD_PRELOAD ? ' ' + env.LD_PRELOAD : '');
   }
   return env;
@@ -130,7 +139,7 @@ async function probeMediaFile(filePath: string): Promise<ProbeResult> {
       } else {
         args = ['-y', '-i', filePath, '-filter_complex', 'showwavespic=s=320x180:colors=0x4ea1ff', '-frames:v', '1', outPath];
       }
-      const r = await runProcess(FFMPEG, args, process.env);
+      const r = await runProcess(FFMPEG, args, ffmpegEnv());
       if (r.code !== 0 && existsSync(outPath)) {
         try { unlinkSync(outPath); } catch {}
       }
@@ -219,7 +228,7 @@ async function computeWaveform(filePath: string): Promise<WaveformPeaks | null> 
         proc = spawn(
           FFMPEG,
           ['-v', 'error', '-i', filePath, '-vn', '-ac', '1', '-ar', String(WAVEFORM_SAMPLE_RATE), '-f', 'f32le', 'pipe:1'],
-          { stdio: ['ignore', 'pipe', 'pipe'], env: process.env },
+          { stdio: ['ignore', 'pipe', 'pipe'], env: ffmpegEnv() },
         );
       } catch {
         resolve(null);
@@ -370,6 +379,7 @@ function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
+    icon: ICON_PATH,
     backgroundColor: '#0b0d10',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

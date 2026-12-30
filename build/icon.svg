@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#0b0d10"/>
+  <!-- bold K -->
+  <path d="M88 104 h68 v120 l112 -120 h86 L228 236 l136 172 h-90 L156 280 v128 h-68 Z" fill="#4ea1ff"/>
+  <!-- play triangle -->
+  <path d="M360 188 l68 48 l-68 48 Z" fill="#ff8a3d"/>
+</svg>
