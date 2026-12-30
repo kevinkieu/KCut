@@ -37,6 +37,37 @@ export interface TimelineExportResult {
   durationSeconds?: number;
 }
 
+
+export interface RecorderOptions {
+  fps: 30 | 60;
+  bitrateMbps: 8 | 12 | 20;
+  desktopAudio: boolean;
+  micAudio: boolean;
+}
+
+export interface RecorderProgress {
+  recording: boolean;
+  elapsed: number;
+  sizeBytes: number;
+  droppedFrames: number | null;
+  encoder: 'h264_vaapi' | 'libx264';
+  outputPath: string;
+  warnings: string[];
+}
+
+export interface RecorderResult {
+  ok: boolean;
+  outputPath: string;
+  mkvPath: string;
+  remuxed: boolean;
+  duration: number;
+  sizeBytes: number;
+  encoder: 'h264_vaapi' | 'libx264';
+  warnings: string[];
+  error?: string;
+  stderrTail?: string;
+}
+
 export interface KCutAPI {
   // legacy prototype helpers
   openVideo: () => Promise<string | null>;
@@ -86,6 +117,13 @@ export interface KCutAPI {
   cancelTimelineExport: (id: string) => Promise<{ cancelled: boolean }>;
   onTimelineExportProgress: (cb: (p: TimelineExportProgress) => void) => () => void;
   revealExport: (path: string) => Promise<boolean>;
+  // screen recorder
+  getAudioStreamCount: (path: string) => Promise<number>;
+  recordStart: (options: RecorderOptions) => Promise<RecorderResult>;
+  recordStop: () => Promise<RecorderResult>;
+  recordStatus: () => Promise<{ recording: boolean; status: RecorderProgress | null }>;
+  onRecordProgress: (cb: (p: RecorderProgress) => void) => () => void;
+  onRecordState: (cb: (s: { recording: boolean; status: RecorderProgress | null }) => void) => () => void;
 }
 
 const api: KCutAPI = {
@@ -124,6 +162,20 @@ const api: KCutAPI = {
     return () => ipcRenderer.removeListener('timeline-export:progress', h);
   },
   revealExport: (p) => ipcRenderer.invoke('export:reveal', p),
+  getAudioStreamCount: (p) => ipcRenderer.invoke('media:audioStreams', p),
+  recordStart: (o) => ipcRenderer.invoke('record:start', o),
+  recordStop: () => ipcRenderer.invoke('record:stop'),
+  recordStatus: () => ipcRenderer.invoke('record:status'),
+  onRecordProgress: (cb) => {
+    const h = (_e: any, p: any) => cb(p);
+    ipcRenderer.on('record:progress', h);
+    return () => ipcRenderer.removeListener('record:progress', h);
+  },
+  onRecordState: (cb) => {
+    const h = (_e: any, s: any) => cb(s);
+    ipcRenderer.on('record:state', h);
+    return () => ipcRenderer.removeListener('record:state', h);
+  },
 };
 
 contextBridge.exposeInMainWorld('kcut', api);

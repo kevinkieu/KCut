@@ -7,6 +7,7 @@
   import Inspector from './components/Inspector.svelte';
   import Timeline from './components/Timeline.svelte';
   import ExportPanel from './components/ExportPanel.svelte';
+  import RecorderPanel from './components/RecorderPanel.svelte';
 
   const editor = new Editor();
 
@@ -197,6 +198,7 @@
   <div class="main">
     <aside class="left">
       <MediaBin {editor} />
+      <RecorderPanel {editor} />
     </aside>
     <main class="center">
       <Preview {editor} />
@@ -349,6 +351,15 @@
     width: 280px;
     flex: 0 0 280px;
     min-height: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid #232a33;
+  }
+  .left :global(.media-bin) {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    border-right: none;
   }
   .center {
     flex: 1;
@@ -364,10 +375,11 @@
     flex-direction: column;
     border-left: 1px solid #232a33;
     background: #11151a;
+    overflow-y: auto;
   }
   .inspector-wrap {
     flex: 1;
-    min-height: 0;
+    min-height: 220px;
     overflow: hidden;
     display: flex;
   }

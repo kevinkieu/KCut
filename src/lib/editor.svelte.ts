@@ -546,6 +546,61 @@ export class Editor {
     return this.applyResult(P.setClipSpeed(this.project, clipId, speed));
   }
 
+  /**
+   * Adds a recording to the bin and places it on the timeline: full video on V1
+   * with game audio (stream 0) and mic audio (stream 1) on A1 as separate clips.
+   */
+  async importRecordingToTimeline(filePath: string): Promise<boolean> {
+    if (!filePath) return false;
+    let mediaId = this.project.media.find((m) => m.path === filePath)?.id ?? '';
+    if (!mediaId) {
+      await this.importMediaPaths([filePath]);
+      mediaId = this.project.media.find((m) => m.path === filePath)?.id ?? '';
+    }
+    const media = mediaId ? P.getMedia(this.project, mediaId) : undefined;
+    if (!media) return false;
+    let streamCount = 1;
+    try {
+      streamCount = await window.kcut.getAudioStreamCount(filePath);
+    } catch {
+      streamCount = media.hasAudio ? 1 : 0;
+    }
+    const v1 = P.getTrack(this.project, 'V1') ?? this.project.tracks.find((t) => t.kind === 'video');
+    const a1 = P.getTrack(this.project, 'A1') ?? this.project.tracks.find((t) => t.kind === 'audio');
+    if (!v1) {
+      this.toast('Không có track video V1');
+      return false;
+    }
+    if (v1.locked) {
+      this.toast('Track V1 đang khóa');
+      return false;
+    }
+    const duration = Math.max(P.MIN_CLIP_DURATION, media.duration);
+    const start = P.findFreeStart(this.project, v1.id, Math.max(0, this.playhead), duration);
+    let next = this.project;
+    const vDraft = P.defaultClip(media, v1.id, start, { duration, sourceIn: 0, sourceOut: duration, audioStream: 0 });
+    const vRes = P.addClip(next, vDraft);
+    if (!vRes.ok) {
+      this.toast(vRes.error ?? 'Không thêm được clip video');
+      return false;
+    }
+    next = vRes.project;
+    let audioAdded = false;
+    if (a1 && !a1.locked && streamCount >= 2 && media.hasAudio) {
+      const aStart = P.findFreeStart(next, a1.id, start, duration);
+      const aDraft = P.defaultClip(media, a1.id, aStart, { duration, sourceIn: 0, sourceOut: duration, audioStream: 1 });
+      const aRes = P.addClip(next, aDraft);
+      if (aRes.ok) {
+        next = aRes.project;
+        audioAdded = true;
+      }
+    }
+    this.applyProject(next);
+    this.selectedClipId = vRes.clipId ?? vDraft.id;
+    this.toast(audioAdded ? 'Đã đưa vào timeline: video V1 + tiếng game + micro (A1)' : 'Đã đưa vào timeline: video V1');
+    return true;
+  }
+
   // ----- text clips & SRT subtitles -----
 
   textTrack(): Track | undefined {

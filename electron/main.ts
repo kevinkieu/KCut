@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, screen, globalShortcut } from 'electron';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { Recorder, recordingsDir } from './recorder';
 import { deserializeProject, projectDuration, type Project } from '../src/lib/project';
 import {
   applyAssPath,
@@ -399,6 +400,37 @@ function createWindow() {
 
 app.whenReady().then(() => {
   createWindow();
+  // Test hook: scripted real recording, e.g. KCUT_TEST_RECORD_SECONDS=6 KCUT_TEST_RECORD_OUT=/tmp/rec.json
+  const testSecs = Number(process.env.KCUT_TEST_RECORD_SECONDS || 0);
+  if (testSecs > 0) {
+    const outFile = process.env.KCUT_TEST_RECORD_OUT || '';
+    setTimeout(() => {
+      void (async () => {
+        const disp = primaryDisplayInfo();
+        const started = await recorder.start({
+          display: process.env.DISPLAY || ':0',
+          width: disp.width,
+          height: disp.height,
+          fps: 60,
+          bitrateMbps: 12,
+          desktopAudio: true,
+          micAudio: true,
+        });
+        await notifyRecordState();
+        setTimeout(() => {
+          void (async () => {
+            const final = await recorder.stop();
+            await notifyRecordState();
+            const result = { started, final };
+            if (outFile) {
+              try { writeFileSync(outFile, JSON.stringify(result, null, 2), 'utf8'); } catch {}
+            }
+            console.log('KCUT_TEST_RECORD_RESULT ' + JSON.stringify(result));
+          })();
+        }, Math.round(testSecs * 1000));
+      })();
+    }, 1500);
+  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -862,6 +894,97 @@ ipcMain.handle('export:reveal', async (_e, filePath: string) => {
   } catch {
     return false;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Audio stream helpers (multi-track recordings) + screen recorder IPC
+// ---------------------------------------------------------------------------
+
+const recorder = new Recorder(
+  {
+    ffmpeg: FFMPEG,
+    ffprobe: FFPROBE,
+    env: ffmpegEnv(),
+    videosDir: recordingsDir(),
+    display: process.env.DISPLAY || ':0',
+  },
+  (p) => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('record:progress', p);
+    }
+  },
+);
+
+function primaryDisplayInfo() {
+  const d = screen.getPrimaryDisplay();
+  const size = d.size;
+  return { width: size.width, height: size.height };
+}
+
+ipcMain.handle('media:audioStreams', async (_e, filePath: string) => {
+  if (!filePath || typeof filePath !== 'string' || !existsSync(filePath)) return 0;
+  try {
+    const r = await runProcess(FFPROBE, ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath]);
+    if (r.code !== 0) return 0;
+    return r.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+  } catch {
+    return 0;
+  }
+});
+
+async function notifyRecordState() {
+  const st = recorder.status();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('record:state', { recording: recorder.active, status: st });
+  }
+}
+
+ipcMain.handle('record:start', async (_e, options: any) => {
+  const disp = primaryDisplayInfo();
+  const res = await recorder.start({
+    display: process.env.DISPLAY || ':0',
+    width: disp.width,
+    height: disp.height,
+    fps: options?.fps === 30 ? 30 : 60,
+    bitrateMbps: options?.bitrateMbps === 8 || options?.bitrateMbps === 20 ? options.bitrateMbps : 12,
+    desktopAudio: options?.desktopAudio !== false,
+    micAudio: options?.micAudio !== false,
+  });
+  await notifyRecordState();
+  return res;
+});
+
+ipcMain.handle('record:stop', async () => {
+  const res = await recorder.stop();
+  await notifyRecordState();
+  return res;
+});
+
+ipcMain.handle('record:status', async () => ({ recording: recorder.active, status: recorder.status() }));
+
+app.on('before-quit', () => {
+  globalShortcut.unregisterAll();
+  recorder.killNow();
+});
+
+app.whenReady().then(() => {
+  try {
+    globalShortcut.register('Control+Shift+R', () => {
+      void (async () => {
+        if (recorder.active) {
+          await recorder.stop();
+        } else {
+          const disp = primaryDisplayInfo();
+          await recorder.start({ display: process.env.DISPLAY || ':0', width: disp.width, height: disp.height, fps: 60, bitrateMbps: 12, desktopAudio: true, micAudio: true });
+        }
+        await notifyRecordState();
+      })();
+    });
+  } catch {}
+});
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll();
 });
 
 app.on('before-quit', () => {

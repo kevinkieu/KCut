@@ -299,6 +299,12 @@ interface ClipInput {
   video: boolean;
 }
 
+/** FFmpeg audio stream spec for a clip: default first audio stream (`[N:a]`), or `[N:a:S]` when audioStream > 0. */
+export function audioStreamSpec(index: number, clip: Pick<Clip, 'audioStream'>): string {
+  const s = typeof clip.audioStream === 'number' && Number.isFinite(clip.audioStream) && clip.audioStream > 0 ? Math.floor(clip.audioStream) : 0;
+  return s > 0 ? `[${index}:a:${s}]` : `[${index}:a]`;
+}
+
 function buildClipInputArgs(clip: Clip, media: MediaAsset, fps: number): string[] {
   const start = Math.max(0, clip.sourceIn);
   const duration = Math.max(0.001, clip.duration);
@@ -612,7 +618,7 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
           const label = nextFxLabel('fxa');
           const canSound = input.media.kind === 'video' && input.media.hasAudio && volume > 0;
           if (canSound) {
-            const parts: string[] = [`[${input.index}:a]asetpts=PTS-STARTPTS`];
+            const parts: string[] = [`${audioStreamSpec(input.index, clip)}asetpts=PTS-STARTPTS`];
             parts.push(...atempoChain(clipSpeed(clip)));
             parts.push(`atrim=duration=${num(dur)}`);
             const fi = clipFadeIn(clip);
@@ -676,7 +682,7 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
     const isOverlayTrack = track.kind === 'video' && track.id !== mainTrackId;
     const inc = isOverlayTrack ? incomingTransitionDuration(project, clip) : 0;
     const out = isOverlayTrack ? transitionDuration(project, clip) : 0;
-    const parts: string[] = [`[${index}:a]asetpts=PTS-STARTPTS`];
+    const parts: string[] = [`${audioStreamSpec(index, clip)}asetpts=PTS-STARTPTS`];
     parts.push(...atempoChain(clipSpeed(clip)));
     parts.push(`atrim=duration=${num(clipDur)}`);
     if (inc > 0) {

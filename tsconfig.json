@@ -11,7 +11,7 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "jsx": "preserve",
-    "types": ["vite/client", "svelte"]
+    "types": ["vite/client", "svelte", "node"]
   },
   "include": ["src"],
   "exclude": ["node_modules", "dist", "out"]

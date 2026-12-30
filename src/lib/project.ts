@@ -91,6 +91,8 @@ export interface Clip {
   speed?: number;
   /** Crossfade length into the next adjacent clip on the same video track (seconds). */
   transitionToNext?: number;
+  /** Audio stream index (0-based among audio streams; default 0 = first audio stream). */
+  audioStream?: number;
 }
 
 export type ClipPatch = Partial<
@@ -115,6 +117,7 @@ export type ClipPatch = Partial<
     | 'fadeOut'
     | 'speed'
     | 'transitionToNext'
+    | 'audioStream'
   >
 >;
 
@@ -339,9 +342,17 @@ export function projectDuration(project: Project): number {
   return end;
 }
 
-export function trackAcceptsMedia(track: Track, media: Pick<MediaAsset, 'kind'>): boolean {
+export function trackAcceptsMedia(
+  track: Track,
+  media: Pick<MediaAsset, 'kind' | 'hasAudio'>,
+  clip?: Partial<Pick<Clip, 'audioStream'>>,
+): boolean {
   if (track.kind === 'text') return false;
-  if (track.kind === 'audio') return media.kind === 'audio';
+  if (track.kind === 'audio') {
+    if (media.kind === 'audio') return true;
+    // Audio-track clip pulled from a video asset: requires audio and an explicit stream >= 1.
+    return media.kind === 'video' && Boolean(media.hasAudio) && (clip?.audioStream ?? 0) > 0;
+  }
   return media.kind === 'video' || media.kind === 'image';
 }
 
@@ -600,7 +611,7 @@ export function addClip(project: Project, clip: Clip): OpResult {
   } else {
     const media = clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
     if (!media) return fail(project, 'Không tìm thấy media');
-    if (!trackAcceptsMedia(track, media)) return fail(project, 'Track không tương thích với media');
+    if (!trackAcceptsMedia(track, media, clip)) return fail(project, 'Track không tương thích với media');
   }
   if (track.locked) return fail(project, 'Track đang khóa');
 
@@ -664,7 +675,7 @@ export function moveClip(
   } else {
     const media = clip.mediaId ? getMedia(project, clip.mediaId) : undefined;
     if (!media) return fail(project, 'Không tìm thấy media');
-    if (!trackAcceptsMedia(targetTrack, media)) {
+    if (!trackAcceptsMedia(targetTrack, media, clip)) {
       return fail(project, 'Track đích không tương thích với media');
     }
   }
@@ -1043,7 +1054,7 @@ export function relinkMedia(project: Project, mediaId: string, info: RelinkMedia
     if (clip.mediaId !== mediaId) continue;
     const track = getTrack(project, clip.trackId);
     if (!track) return fail(project, 'Clip tham chiếu track không tồn tại');
-    if (!trackAcceptsMedia(track, { kind })) {
+    if (!trackAcceptsMedia(track, { kind, hasAudio: Boolean(info.hasAudio) }, clip)) {
       return fail(project, `Tệp mới không tương thích với track ${track.name}`);
     }
   }
@@ -1209,7 +1220,13 @@ function validateClip(
     fadeOut: c.fadeOut === undefined ? DEFAULT_FADE : (c.fadeOut as number),
     transitionToNext:
       c.transitionToNext === undefined ? DEFAULT_TRANSITION : (c.transitionToNext as number),
+    ...(!isText && isFiniteNumber(c.audioStream) && c.audioStream > 0
+      ? { audioStream: Math.floor(c.audioStream as number) }
+      : {}),
   };
+  if (c.audioStream !== undefined && (!isFiniteNumber(c.audioStream) || c.audioStream < 0)) {
+    throw new Error('Clip audioStream không hợp lệ');
+  }
   if (c.fadeIn !== undefined && !isFiniteNumber(c.fadeIn)) throw new Error('Clip fadeIn không hợp lệ');
   if (c.fadeOut !== undefined && !isFiniteNumber(c.fadeOut)) throw new Error('Clip fadeOut không hợp lệ');
   if (c.transitionToNext !== undefined && !isFiniteNumber(c.transitionToNext)) {
@@ -1305,7 +1322,10 @@ export function deserializeProject(input: string | unknown): Project {
     if (isTextClip(c)) continue;
     const track = trackIds.get(c.trackId)!;
     const asset = mediaById.get(c.mediaId as string)!;
-    if (!trackAcceptsMedia(track, asset)) {
+    // Legacy files may hold a video clip on an audio track; keep them loading.
+    const legacyAudioTrackClip =
+      track.kind === 'audio' && asset.kind === 'video' && Boolean(asset.hasAudio) && c.audioStream === undefined;
+    if (!trackAcceptsMedia(track, asset, c) && !legacyAudioTrackClip) {
       throw new Error('Clip không tương thích với track');
     }
   }

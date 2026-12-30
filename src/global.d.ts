@@ -35,6 +35,37 @@ export interface TimelineExportResult {
   durationSeconds?: number;
 }
 
+
+export interface RecorderOptions {
+  fps: 30 | 60;
+  bitrateMbps: 8 | 12 | 20;
+  desktopAudio: boolean;
+  micAudio: boolean;
+}
+
+export interface RecorderProgress {
+  recording: boolean;
+  elapsed: number;
+  sizeBytes: number;
+  droppedFrames: number | null;
+  encoder: 'h264_vaapi' | 'libx264';
+  outputPath: string;
+  warnings: string[];
+}
+
+export interface RecorderResult {
+  ok: boolean;
+  outputPath: string;
+  mkvPath: string;
+  remuxed: boolean;
+  duration: number;
+  sizeBytes: number;
+  encoder: 'h264_vaapi' | 'libx264';
+  warnings: string[];
+  error?: string;
+  stderrTail?: string;
+}
+
 export interface KCutAPI {
   openVideo: () => Promise<string | null>;
   readFile: (path: string) => Promise<ArrayBuffer>;
@@ -77,6 +108,12 @@ export interface KCutAPI {
   cancelTimelineExport: (id: string) => Promise<{ cancelled: boolean }>;
   onTimelineExportProgress: (cb: (p: TimelineExportProgress) => void) => () => void;
   revealExport: (path: string) => Promise<boolean>;
+  getAudioStreamCount: (path: string) => Promise<number>;
+  recordStart: (options: RecorderOptions) => Promise<RecorderResult>;
+  recordStop: () => Promise<RecorderResult>;
+  recordStatus: () => Promise<{ recording: boolean; status: RecorderProgress | null }>;
+  onRecordProgress: (cb: (p: RecorderProgress) => void) => () => void;
+  onRecordState: (cb: (s: { recording: boolean; status: RecorderProgress | null }) => void) => () => void;
 }
 
 declare global {

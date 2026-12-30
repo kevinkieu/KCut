@@ -1,5 +1,5 @@
 // Web Audio preview playback for timeline clips using Mediabunny AudioBufferSink.
-import { ALL_FORMATS, AudioBufferSink, BlobSource, Input } from 'mediabunny';
+import { ALL_FORMATS, AudioBufferSink, BlobSource, Input, type InputAudioTrack } from 'mediabunny';
 import { getMediaBlob } from './assetCache';
 import {
   clipEnd,
@@ -36,7 +36,7 @@ export class AudioEngine {
     } catch {}
   }
 
-  private async decodeMedia(media: MediaAsset): Promise<AudioBuffer | null> {
+  private async decodeMedia(media: MediaAsset, audioStream = 0): Promise<AudioBuffer | null> {
     if (!media.hasAudio || media.kind === 'image') return null;
     let blob: Blob;
     try {
@@ -46,7 +46,8 @@ export class AudioEngine {
     }
     const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(blob) });
     try {
-      const at = await input.getPrimaryAudioTrack();
+      const tracks = await input.getAudioTracks();
+      const at: InputAudioTrack | null = tracks[audioStream] ?? (audioStream === 0 ? await input.getPrimaryAudioTrack() : null);
       if (!at) return null;
       const sink = new AudioBufferSink(at);
       const chunks: { buffer: AudioBuffer; timestamp: number; duration: number }[] = [];
@@ -78,11 +79,12 @@ export class AudioEngine {
     }
   }
 
-  private getBuffer(media: MediaAsset): Promise<AudioBuffer | null> {
-    let pending = this.cache.get(media.id);
+  private getBuffer(media: MediaAsset, audioStream = 0): Promise<AudioBuffer | null> {
+    const key = `${media.id}:${audioStream}`;
+    let pending = this.cache.get(key);
     if (!pending) {
-      pending = this.decodeMedia(media);
-      this.cache.set(media.id, pending);
+      pending = this.decodeMedia(media, audioStream);
+      this.cache.set(key, pending);
     }
     return pending;
   }
@@ -119,11 +121,22 @@ export class AudioEngine {
       if (!clip.mediaId) continue;
       const m = getMedia(project, clip.mediaId);
       if (m) mediaNeeded.set(m.id, m);
+      if (clip.audioStream && m) {
+        const stream = Math.floor(clip.audioStream);
+        const m2 = { ...m, id: `${m.id}::stream${stream}` };
+        mediaNeeded.set(m2.id, m2);
+      }
     }
     const buffers = new Map<string, AudioBuffer | null>();
     await Promise.all(
       [...mediaNeeded.values()].map(async (m) => {
-        buffers.set(m.id, await this.getBuffer(m));
+        const sep = m.id.indexOf('::stream');
+        if (sep >= 0) {
+          const real = mediaNeeded.get(m.id.slice(0, sep))!;
+          buffers.set(m.id, await this.getBuffer(real, Number(m.id.slice(sep + 8))));
+        } else {
+          buffers.set(m.id, await this.getBuffer(m));
+        }
       }),
     );
     if (run !== this.runId || !isPlaying()) return;
@@ -155,7 +168,7 @@ export class AudioEngine {
       const streamStart = clip.start - inc;
       const streamEnd = clipEnd(clip) + inc;
       if (startTime >= streamEnd) continue;
-      const buf = buffers.get(clip.mediaId);
+      const buf = buffers.get(clip.audioStream ? `${clip.mediaId}::stream${Math.floor(clip.audioStream)}` : clip.mediaId);
       if (!buf) continue;
       const speed = clipSpeed(clip);
       const offsetInStream = Math.max(0, startTime - streamStart);
