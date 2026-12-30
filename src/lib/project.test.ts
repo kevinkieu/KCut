@@ -3,6 +3,7 @@ import {
   addClip,
   addMedia,
   clipAtTime,
+  defaultClip,
   defaultTextClip,
   clipsAtTime,
   clipsOnTrack,
@@ -34,6 +35,9 @@ import {
   type Clip,
   type MediaAsset,
   type Project,
+  clipEffects,
+  hasClipEffects,
+  normalizeHexColor,
 } from './project';
 
 const VIDEO: MediaAsset = {
@@ -814,5 +818,126 @@ describe('slice 2B: speed, fades and transitions', () => {
     const tu = updateClip(tp, tp.clips[0].id, { transitionToNext: 1 }).project;
     expect(tu.clips[0].transitionToNext).toBe(0);
     expect(transitionDuration(tu, tu.clips[0])).toBe(0);
+  });
+});
+
+describe('clip effects (crop, rotation, colour, rounded corners/border)', () => {
+  it('defaults to no effect on new clips and exposes effective effects', () => {
+    const c = makeClip();
+    expect(clipEffects({})).toEqual({
+      cropLeft: 0,
+      cropRight: 0,
+      cropTop: 0,
+      cropBottom: 0,
+      rotation: 0,
+      brightness: 0,
+      contrast: 1,
+      saturation: 1,
+      cornerRadius: 0,
+      borderWidth: 0,
+      borderColor: '#ffffff',
+    });
+    expect(hasClipEffects(c)).toBe(false);
+    const created = defaultClip(VIDEO, 'V1', 0);
+    expect(created.cropLeft).toBe(0);
+    expect(created.contrast).toBe(1);
+    expect(created.saturation).toBe(1);
+    expect(created.borderColor).toBe('#ffffff');
+  });
+
+  it('clamps every effect field in updateClip', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', duration: 4, sourceIn: 0, sourceOut: 4 }));
+    const r = updateClip(p, 'c1', {
+      cropLeft: 0.9,
+      cropRight: -1,
+      cropTop: 0.2,
+      cropBottom: 0.45,
+      rotation: 300,
+      brightness: -5,
+      contrast: 9,
+      saturation: -2,
+      cornerRadius: 999,
+      borderWidth: 100,
+      borderColor: '#ABC',
+    });
+    expect(r.ok).toBe(true);
+    const c = getClip(r.project, 'c1')!;
+    expect(c.cropLeft).toBeCloseTo(0.45);
+    expect(c.cropRight).toBe(0);
+    expect(c.cropTop).toBeCloseTo(0.2);
+    expect(c.cropBottom).toBeCloseTo(0.45);
+    expect(c.rotation).toBe(180);
+    expect(c.brightness).toBe(-0.5);
+    expect(c.contrast).toBe(1.5);
+    expect(c.saturation).toBe(0);
+    expect(c.cornerRadius).toBe(200);
+    expect(c.borderWidth).toBe(20);
+    expect(c.borderColor).toBe('#aabbcc');
+    expect(hasClipEffects(c)).toBe(true);
+    const r2 = updateClip(p, 'c1', { rotation: -270, brightness: 0.8, borderColor: 'not-a-color' });
+    const c2 = getClip(r2.project, 'c1')!;
+    expect(c2.rotation).toBe(-180);
+    expect(c2.brightness).toBe(0.5);
+    expect(c2.borderColor).toBe('#ffffff');
+    expect(normalizeHexColor('#FF00AA')).toBe('#ff00aa');
+  });
+
+  it('round-trips effect fields through serialize/deserialize and defaults old clips', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', duration: 4, sourceIn: 0, sourceOut: 4 }));
+    const res = updateClip(p, 'c1', {
+      cropLeft: 0.1,
+      cropRight: 0.05,
+      cropTop: 0.02,
+      cropBottom: 0.03,
+      rotation: 12.5,
+      brightness: 0.15,
+      contrast: 1.1,
+      saturation: 0.2,
+      cornerRadius: 40,
+      borderWidth: 4,
+      borderColor: '#00ff88',
+    });
+    const c = getClip(res.project, 'c1')!;
+    const loaded = deserializeProject(serializeProject(res.project));
+    const lc = getClip(loaded, 'c1')!;
+    expect(lc).toEqual(c);
+    expect(lc).toMatchObject({
+      cropLeft: 0.1,
+      cropRight: 0.05,
+      rotation: 12.5,
+      brightness: 0.15,
+      contrast: 1.1,
+      saturation: 0.2,
+      cornerRadius: 40,
+      borderWidth: 4,
+      borderColor: '#00ff88',
+    });
+
+    // A legacy project without effect fields still loads with neutral defaults.
+    const legacy = JSON.parse(serializeProject(p));
+    delete legacy.clips[0].cropLeft;
+    delete legacy.clips[0].saturation;
+    delete legacy.clips[0].cornerRadius;
+    delete legacy.clips[0].borderColor;
+    const oldLoaded = deserializeProject(legacy);
+    const oldClip = oldLoaded.clips[0];
+    expect(oldClip.cropLeft).toBe(0);
+    expect(oldClip.saturation).toBe(1);
+    expect(oldClip.cornerRadius).toBe(0);
+    expect(oldClip.borderColor).toBe('#ffffff');
+    expect(hasClipEffects(oldClip)).toBe(false);
+  });
+
+  it('rejects non-numeric effect fields and non-string borderColor on load', () => {
+    let p = baseProject();
+    p = withClip(p, makeClip({ id: 'c1', duration: 4, sourceIn: 0, sourceOut: 4 }));
+    const raw = JSON.parse(serializeProject(p));
+    raw.clips[0].rotation = '45';
+    expect(() => deserializeProject(raw)).toThrow(/rotation/);
+    const raw2 = JSON.parse(serializeProject(p));
+    raw2.clips[0].borderColor = 123;
+    expect(() => deserializeProject(raw2)).toThrow(/borderColor/);
   });
 });

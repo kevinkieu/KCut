@@ -214,10 +214,42 @@
     in vec2 a_pos; in vec2 a_uv; out vec2 v_uv;
     void main(){ gl_Position = vec4(a_pos,0.0,1.0); v_uv = a_uv; }`;
     const fs = `#version 300 es
-    precision mediump float;
+    precision highp float;
     in vec2 v_uv; out vec4 o;
-    uniform sampler2D u_tex; uniform float u_alpha;
-    void main(){ vec4 c = texture(u_tex, v_uv); o = vec4(c.rgb, c.a*u_alpha); }`;
+    uniform sampler2D u_tex;
+    uniform float u_alpha;
+    uniform vec4 u_crop;        // left, right, top, bottom fractions
+    uniform vec3 u_color;       // brightness, contrast, saturation
+    uniform vec2 u_size;        // clip box size in preview pixels
+    uniform float u_radius;     // corner radius in preview pixels
+    uniform float u_borderWidth;// border width in preview pixels
+    uniform vec4 u_borderColor;
+    void main(){
+      vec2 uv = vec2(
+        u_crop.x + v_uv.x * (1.0 - u_crop.x - u_crop.y),
+        u_crop.z + v_uv.y * (1.0 - u_crop.z - u_crop.w)
+      );
+      vec4 c = texture(u_tex, uv);
+      vec3 rgb = c.rgb;
+      // Colour adjust: brightness/contrast around 0.5, then saturation via luma.
+      rgb = (rgb - 0.5) * u_color.y + 0.5 + u_color.x;
+      float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+      rgb = mix(vec3(luma), rgb, u_color.z);
+      float alpha = c.a;
+      if (u_radius > 0.0 || u_borderWidth > 0.0) {
+        vec2 half_ = u_size * 0.5;
+        vec2 p = v_uv * u_size - half_;
+        float r = min(u_radius, min(half_.x, half_.y));
+        vec2 q = abs(p) - (half_ - vec2(r));
+        float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        float inside = 1.0 - smoothstep(-0.5, 0.5, dist);
+        alpha *= inside;
+        if (u_borderWidth > 0.0 && dist > -u_borderWidth) {
+          rgb = mix(rgb, u_borderColor.rgb, inside);
+        }
+      }
+      o = vec4(clamp(rgb, 0.0, 1.0), alpha * u_alpha);
+    }`;
     const vsh = compile(gl.VERTEX_SHADER, vs);
     const fsh = compile(gl.FRAGMENT_SHADER, fs);
     program = gl.createProgram()!;
@@ -330,6 +362,25 @@
     gl!.texImage2D(gl!.TEXTURE_2D, 0, gl!.RGBA, gl!.RGBA, gl!.UNSIGNED_BYTE, canvas);
   }
 
+  interface LayerFx {
+    crop?: [number, number, number, number];
+    color?: [number, number, number];
+    sizePx?: [number, number];
+    radiusPx?: number;
+    borderPx?: number;
+    borderColor?: [number, number, number];
+    rotation?: number;
+    cxPx?: number;
+    cyPx?: number;
+  }
+
+  function hexToRgb(hex: string | undefined): [number, number, number] {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec((hex ?? '').trim());
+    if (!m) return [1, 1, 1];
+    const n = parseInt(m[1], 16);
+    return [((n >> 16) & 0xff) / 255, ((n >> 8) & 0xff) / 255, (n & 0xff) / 255];
+  }
+
   function drawLayer(
     tex: WebGLTexture,
     alpha: number,
@@ -337,12 +388,46 @@
     y0: number,
     x1: number,
     y1: number,
+    fx: LayerFx = {},
   ) {
+    const crop = fx.crop ?? [0, 0, 0, 0];
+    const color = fx.color ?? [0, 1, 1];
+    const sizePx = fx.sizePx ?? [0, 0];
+    let quad: [number, number][];
+    if (fx.rotation && fx.sizePx) {
+      // Rotate the quad around the clip centre (screen coords, y down; positive = clockwise).
+      const cx = fx.cxPx ?? 0;
+      const cy = fx.cyPx ?? 0;
+      const halfW = fx.sizePx[0] / 2;
+      const halfH = fx.sizePx[1] / 2;
+      const rad = (fx.rotation * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const corners: [number, number][] = [
+        [-halfW, -halfH],
+        [halfW, -halfH],
+        [-halfW, halfH],
+        [halfW, halfH],
+      ];
+      quad = corners.map(([dx, dy]) => {
+        const sx = cx + dx * cos - dy * sin;
+        const sy = cy + dx * sin + dy * cos;
+        return [(sx / W) * 2 - 1, 1 - (sy / H) * 2];
+      });
+    } else {
+      quad = [
+        [x0, y0],
+        [x1, y0],
+        [x0, y1],
+        [x1, y1],
+      ];
+    }
+    const [q0, q1, q2, q3] = quad;
     const verts = new Float32Array([
-      x0, y0, 0, 1,
-      x1, y0, 1, 1,
-      x0, y1, 0, 0,
-      x1, y1, 1, 0,
+      q0[0], q0[1], 0, 1,
+      q1[0], q1[1], 1, 1,
+      q2[0], q2[1], 0, 0,
+      q3[0], q3[1], 1, 0,
     ]);
     gl!.bindBuffer(gl!.ARRAY_BUFFER, vbo);
     gl!.bufferSubData(gl!.ARRAY_BUFFER, 0, verts);
@@ -350,6 +435,13 @@
     gl!.bindTexture(gl!.TEXTURE_2D, tex);
     gl!.uniform1i(gl!.getUniformLocation(program!, 'u_tex'), 0);
     gl!.uniform1f(gl!.getUniformLocation(program!, 'u_alpha'), alpha);
+    gl!.uniform4f(gl!.getUniformLocation(program!, 'u_crop'), crop[0], crop[1], crop[2], crop[3]);
+    gl!.uniform3f(gl!.getUniformLocation(program!, 'u_color'), color[0], color[1], color[2]);
+    gl!.uniform2f(gl!.getUniformLocation(program!, 'u_size'), sizePx[0], sizePx[1]);
+    gl!.uniform1f(gl!.getUniformLocation(program!, 'u_radius'), fx.radiusPx ?? 0);
+    gl!.uniform1f(gl!.getUniformLocation(program!, 'u_borderWidth'), fx.borderPx ?? 0);
+    const bc = fx.borderColor ?? [1, 1, 1];
+    gl!.uniform4f(gl!.getUniformLocation(program!, 'u_borderColor'), bc[0], bc[1], bc[2], 1);
     gl!.drawArrays(gl!.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -440,6 +532,7 @@
 
       uploadCanvas(textures[layerIndex], canvas);
 
+      const fx = P.clipEffects(clip);
       let baseW: number;
       let baseH: number;
       if (aspect > canvasAspect) {
@@ -449,6 +542,9 @@
         baseH = H * clip.scale;
         baseW = baseH * aspect;
       }
+      // Crop shrinks the visible box; UV sub-rect is sampled in the shader.
+      baseW *= 1 - fx.cropLeft - fx.cropRight;
+      baseH *= 1 - fx.cropTop - fx.cropBottom;
       const cx = W / 2 + clip.x * (W / project.canvas.width);
       const cy = H / 2 + clip.y * (H / project.canvas.height);
       const x0 = ((cx - baseW / 2) / W) * 2 - 1;
@@ -457,7 +553,38 @@
       const yBot = 1 - ((cy + baseH / 2) / H) * 2;
       const alpha =
         Math.max(0, Math.min(1, clip.opacity)) * P.clipFadeFactor(clip, t) * transitionAlpha;
-      drawLayer(textures[layerIndex], alpha, x0, yBot, x1, yTop);
+      // Effect radii/widths are defined at project canvas scale (0..200 / 0..20 px).
+      const canvasScaleX = W / project.canvas.width;
+      const canvasScaleY = H / project.canvas.height;
+      const radiusPx = fx.cornerRadius * canvasScaleX;
+      const borderPx = fx.borderWidth * canvasScaleX;
+      const hasFx =
+        fx.cropLeft > 0 ||
+        fx.cropRight > 0 ||
+        fx.cropTop > 0 ||
+        fx.cropBottom > 0 ||
+        Math.abs(fx.rotation) > 1e-4 ||
+        Math.abs(fx.brightness) > 1e-4 ||
+        Math.abs(fx.contrast - 1) > 1e-4 ||
+        Math.abs(fx.saturation - 1) > 1e-4 ||
+        radiusPx > 0.01 ||
+        borderPx > 0.01;
+      if (hasFx) {
+        drawLayer(textures[layerIndex], alpha, x0, yBot, x1, yTop, {
+          crop: [fx.cropLeft, fx.cropRight, fx.cropTop, fx.cropBottom],
+          color: [fx.brightness, fx.contrast, fx.saturation],
+          sizePx: [baseW, baseH],
+          radiusPx,
+          borderPx,
+          borderColor: hexToRgb(fx.borderColor),
+          rotation: fx.rotation,
+          cxPx: cx,
+          cyPx: cy,
+        });
+      } else {
+        drawLayer(textures[layerIndex], alpha, x0, yBot, x1, yTop);
+      }
+      void canvasScaleY;
       layerIndex += 1;
     }
 

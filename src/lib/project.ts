@@ -20,6 +20,47 @@ export const MAX_SPEED = 4;
 export const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 export const DEFAULT_FADE = 0;
 export const DEFAULT_TRANSITION = 0;
+// Clip effects (crop / rotation / colour / rounded PiP): defaults = no effect.
+export const MAX_CROP_FRACTION = 0.45;
+export const MIN_ROTATION = -180;
+export const MAX_ROTATION = 180;
+export const MIN_BRIGHTNESS = -0.5;
+export const MAX_BRIGHTNESS = 0.5;
+export const MIN_CONTRAST = 0.5;
+export const MAX_CONTRAST = 1.5;
+export const MIN_SATURATION = 0;
+export const MAX_SATURATION = 2;
+export const MAX_CORNER_RADIUS = 200;
+export const MAX_BORDER_WIDTH = 20;
+export const DEFAULT_BORDER_COLOR = '#ffffff';
+
+export interface ClipEffects {
+  cropLeft: number;
+  cropRight: number;
+  cropTop: number;
+  cropBottom: number;
+  rotation: number;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  cornerRadius: number;
+  borderWidth: number;
+  borderColor: string;
+}
+
+export const DEFAULT_CLIP_EFFECTS: ClipEffects = {
+  cropLeft: 0,
+  cropRight: 0,
+  cropTop: 0,
+  cropBottom: 0,
+  rotation: 0,
+  brightness: 0,
+  contrast: 1,
+  saturation: 1,
+  cornerRadius: 0,
+  borderWidth: 0,
+  borderColor: DEFAULT_BORDER_COLOR,
+};
 
 const EPS = 1e-6;
 
@@ -93,6 +134,24 @@ export interface Clip {
   transitionToNext?: number;
   /** Audio stream index (0-based among audio streams; default 0 = first audio stream). */
   audioStream?: number;
+  // Clip effects (optional; defaults = no effect):
+  /** Crop fractions 0..0.45 per side (cut away from the source frame). */
+  cropLeft?: number;
+  cropRight?: number;
+  cropTop?: number;
+  cropBottom?: number;
+  /** Rotation in degrees, -180..180 (free angle). */
+  rotation?: number;
+  /** Colour adjust: brightness -0.5..0.5 (0), contrast 0.5..1.5 (1), saturation 0..2 (1). */
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  /** Rounded corners radius in px at canvas scale, 0..200 (0 = square). */
+  cornerRadius?: number;
+  /** Border width in px at canvas scale, 0..20 (0 = none). */
+  borderWidth?: number;
+  /** Border colour hex (default #ffffff). */
+  borderColor?: string;
 }
 
 export type ClipPatch = Partial<
@@ -118,6 +177,7 @@ export type ClipPatch = Partial<
     | 'speed'
     | 'transitionToNext'
     | 'audioStream'
+    | keyof ClipEffects
   >
 >;
 
@@ -200,15 +260,81 @@ export function clipFadeOut(clip: Pick<Clip, 'fadeOut' | 'duration'>): number {
   return clampFade(clip.fadeOut, clip.duration);
 }
 
-/** Fills defaults and clamps fades/transition/speed on a clip. */
+/** Clamps a numeric effect value to [min,max], falling back to `fallback` for invalid input. */
+function clampEffect(value: unknown, min: number, max: number, fallback: number): number {
+  if (!isFiniteNumber(value)) return fallback;
+  return clamp(value, min, max);
+}
+
+/** Normalises a border colour to lowercase `#rrggbb` (expands `#rgb`), default white. */
+export function normalizeHexColor(value: unknown, fallback = DEFAULT_BORDER_COLOR): string {
+  if (typeof value !== 'string') return fallback;
+  const v = value.trim();
+  const long = /^#?([0-9a-fA-F]{6})$/.exec(v);
+  if (long) return `#${long[1].toLowerCase()}`;
+  const short = /^#?([0-9a-fA-F]{3})$/.exec(v);
+  if (short) {
+    const s = short[1].toLowerCase();
+    return `#${s[0]}${s[0]}${s[1]}${s[1]}${s[2]}${s[2]}`;
+  }
+  return fallback;
+}
+
+/** Clamps effect fields on a partial clip (returns a complete ClipEffects). */
+export function clampClipEffects(clip: Partial<ClipEffects>): ClipEffects {
+  return {
+    cropLeft: clampEffect(clip.cropLeft, 0, MAX_CROP_FRACTION, DEFAULT_CLIP_EFFECTS.cropLeft),
+    cropRight: clampEffect(clip.cropRight, 0, MAX_CROP_FRACTION, DEFAULT_CLIP_EFFECTS.cropRight),
+    cropTop: clampEffect(clip.cropTop, 0, MAX_CROP_FRACTION, DEFAULT_CLIP_EFFECTS.cropTop),
+    cropBottom: clampEffect(clip.cropBottom, 0, MAX_CROP_FRACTION, DEFAULT_CLIP_EFFECTS.cropBottom),
+    rotation: clampEffect(clip.rotation, MIN_ROTATION, MAX_ROTATION, DEFAULT_CLIP_EFFECTS.rotation),
+    brightness: clampEffect(clip.brightness, MIN_BRIGHTNESS, MAX_BRIGHTNESS, DEFAULT_CLIP_EFFECTS.brightness),
+    contrast: clampEffect(clip.contrast, MIN_CONTRAST, MAX_CONTRAST, DEFAULT_CLIP_EFFECTS.contrast),
+    saturation: clampEffect(clip.saturation, MIN_SATURATION, MAX_SATURATION, DEFAULT_CLIP_EFFECTS.saturation),
+    cornerRadius: clampEffect(
+      clip.cornerRadius,
+      0,
+      MAX_CORNER_RADIUS,
+      DEFAULT_CLIP_EFFECTS.cornerRadius,
+    ),
+    borderWidth: clampEffect(clip.borderWidth, 0, MAX_BORDER_WIDTH, DEFAULT_CLIP_EFFECTS.borderWidth),
+    borderColor: normalizeHexColor(clip.borderColor, DEFAULT_CLIP_EFFECTS.borderColor),
+  };
+}
+
+/** Effective (clamped) effect values for a clip, with defaults for absent fields. */
+export function clipEffects(clip: Partial<ClipEffects>): ClipEffects {
+  return clampClipEffects(clip);
+}
+
+/** True when any visual effect differs from its default. */
+export function hasClipEffects(clip: Partial<ClipEffects>): boolean {
+  const e = clipEffects(clip);
+  return (
+    e.cropLeft > EPS ||
+    e.cropRight > EPS ||
+    e.cropTop > EPS ||
+    e.cropBottom > EPS ||
+    Math.abs(e.rotation) > EPS ||
+    Math.abs(e.brightness) > EPS ||
+    Math.abs(e.contrast - 1) > EPS ||
+    Math.abs(e.saturation - 1) > EPS ||
+    e.cornerRadius > EPS ||
+    e.borderWidth > EPS
+  );
+}
+
+/** Fills defaults and clamps fades/transition/speed/effects on a clip. */
 export function normalizeClipEffects(clip: Clip): Clip {
   const isText = isTextClip(clip);
+  const effects = isText ? DEFAULT_CLIP_EFFECTS : clampClipEffects(clip);
   return {
     ...clip,
     speed: isText ? DEFAULT_SPEED : clipSpeed(clip),
     fadeIn: clampFade(clip.fadeIn, clip.duration),
     fadeOut: clampFade(clip.fadeOut, clip.duration),
     transitionToNext: isText ? 0 : clampFade(clip.transitionToNext, clip.duration),
+    ...effects,
   };
 }
 
@@ -468,6 +594,7 @@ export function defaultClip(
     fadeOut: 0,
     speed: 1,
     transitionToNext: 0,
+    ...DEFAULT_CLIP_EFFECTS,
   };
   const merged = { ...base, ...overrides };
   merged.speed = clipSpeed(merged);
@@ -1014,6 +1141,39 @@ export function updateClip(project: Project, clipId: string, patch: ClipPatch): 
   if (patch.transitionToNext !== undefined && Number.isFinite(patch.transitionToNext)) {
     updated.transitionToNext = clampFade(patch.transitionToNext, clip.duration);
   }
+  // Clip effects: clamp each provided field; invalid numbers are ignored, invalid colours reset to default.
+  const effectKeys = Object.keys(DEFAULT_CLIP_EFFECTS) as (keyof ClipEffects)[];
+  const nextEffects = clampClipEffects(clip);
+  let effectsChanged = false;
+  for (const key of effectKeys) {
+    const raw = patch[key];
+    if (raw === undefined) continue;
+    if (key === 'borderColor') {
+      if (typeof raw === 'string') {
+        nextEffects.borderColor = normalizeHexColor(raw);
+        effectsChanged = true;
+      }
+      continue;
+    }
+    if (!isFiniteNumber(raw)) continue;
+    if (key === 'cropLeft' || key === 'cropRight' || key === 'cropTop' || key === 'cropBottom') {
+      nextEffects[key] = clamp(raw, 0, MAX_CROP_FRACTION);
+    } else if (key === 'rotation') {
+      nextEffects.rotation = clamp(raw, MIN_ROTATION, MAX_ROTATION);
+    } else if (key === 'brightness') {
+      nextEffects.brightness = clamp(raw, MIN_BRIGHTNESS, MAX_BRIGHTNESS);
+    } else if (key === 'contrast') {
+      nextEffects.contrast = clamp(raw, MIN_CONTRAST, MAX_CONTRAST);
+    } else if (key === 'saturation') {
+      nextEffects.saturation = clamp(raw, MIN_SATURATION, MAX_SATURATION);
+    } else if (key === 'cornerRadius') {
+      nextEffects.cornerRadius = clamp(raw, 0, MAX_CORNER_RADIUS);
+    } else if (key === 'borderWidth') {
+      nextEffects.borderWidth = clamp(raw, 0, MAX_BORDER_WIDTH);
+    }
+    effectsChanged = true;
+  }
+  if (effectsChanged) Object.assign(updated, nextEffects);
   const normalized = normalizeClipEffects(updated);
   const clips = project.clips.map((c) => (c.id === clipId ? normalized : c));
   return ok(touch({ ...project, clips }), clipId);
@@ -1233,7 +1393,37 @@ function validateClip(
     throw new Error('Clip transitionToNext không hợp lệ');
   }
   if (c.speed !== undefined && !isFiniteNumber(c.speed)) throw new Error('Clip speed không hợp lệ');
-  if (!isText) return normalizeClipEffects(base);
+  for (const key of [
+    'cropLeft',
+    'cropRight',
+    'cropTop',
+    'cropBottom',
+    'rotation',
+    'brightness',
+    'contrast',
+    'saturation',
+    'cornerRadius',
+    'borderWidth',
+  ] as const) {
+    if (c[key] !== undefined && !isFiniteNumber(c[key])) throw new Error(`Clip ${key} không hợp lệ`);
+  }
+  if (c.borderColor !== undefined && typeof c.borderColor !== 'string') {
+    throw new Error('Clip borderColor không hợp lệ');
+  }
+  const rawEffects: Partial<ClipEffects> = {
+    ...(isFiniteNumber(c.cropLeft) ? { cropLeft: c.cropLeft } : {}),
+    ...(isFiniteNumber(c.cropRight) ? { cropRight: c.cropRight } : {}),
+    ...(isFiniteNumber(c.cropTop) ? { cropTop: c.cropTop } : {}),
+    ...(isFiniteNumber(c.cropBottom) ? { cropBottom: c.cropBottom } : {}),
+    ...(isFiniteNumber(c.rotation) ? { rotation: c.rotation } : {}),
+    ...(isFiniteNumber(c.brightness) ? { brightness: c.brightness } : {}),
+    ...(isFiniteNumber(c.contrast) ? { contrast: c.contrast } : {}),
+    ...(isFiniteNumber(c.saturation) ? { saturation: c.saturation } : {}),
+    ...(isFiniteNumber(c.cornerRadius) ? { cornerRadius: c.cornerRadius } : {}),
+    ...(isFiniteNumber(c.borderWidth) ? { borderWidth: c.borderWidth } : {}),
+    ...(typeof c.borderColor === 'string' ? { borderColor: c.borderColor } : {}),
+  };
+  if (!isText) return normalizeClipEffects({ ...base, ...clampClipEffects(rawEffects) });
   {
     return clampTextClip(
       {

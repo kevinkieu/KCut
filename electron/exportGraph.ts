@@ -3,6 +3,7 @@
 // and reused by headless export scripts.
 
 import {
+  clipEffects,
   clipFadeIn,
   clipFadeOut,
   clipSpeed,
@@ -10,7 +11,7 @@ import {
   isTextClip,
   transitionDuration,
 } from '../src/lib/project';
-import type { CanvasSettings, Clip, MediaAsset, Project, Track } from '../src/lib/project';
+import type { CanvasSettings, Clip, ClipEffects, MediaAsset, Project, Track } from '../src/lib/project';
 
 /** Placeholder replaced with the real ASS file path before FFmpeg runs. */
 export const ASS_FILENAME_PLACEHOLDER = '@KCUT_ASS_FILE@';
@@ -426,6 +427,10 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
   const nextFxLabel = (prefix: string) => `${prefix}${fxCounter++}`;
   const canvasAspect = project.canvas.width / project.canvas.height;
   const geometryFor = (clip: Clip, media: MediaAsset) => {
+    // Fit the source frame to the canvas (letterboxed full-frame fit), then
+    // apply crop fraction per side (cropping shrinks the visible box), scale
+    // and position. Rotation is applied later on the scaled box.
+    const effects = clipEffects(clip);
     const mediaAspect =
       media.width > 0 && media.height > 0 ? media.width / media.height : canvasAspect;
     let fitW: number;
@@ -437,22 +442,96 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
       fitH = project.canvas.height;
       fitW = project.canvas.height * mediaAspect;
     }
-    const outW = roundEven(fitW * clip.scale * factor);
-    const outH = roundEven(fitH * clip.scale * factor);
+    const cropX = 1 - effects.cropLeft - effects.cropRight;
+    const cropY = 1 - effects.cropTop - effects.cropBottom;
+    const outW = roundEven(fitW * cropX * clip.scale * factor);
+    const outH = roundEven(fitH * cropY * clip.scale * factor);
     const cx = width / 2 + clip.x * factor;
     const cy = height / 2 + clip.y * factor;
+    const rotationDeg = effects.rotation;
+    const rad = (rotationDeg * Math.PI) / 180;
+    // Bounding box of the rotated clip box; the inner box keeps its target
+    // size and the container is padded transparently for the rotate filter.
+    const rotated = Math.abs(rotationDeg) > 1e-6;
+    const boxW = rotated
+      ? roundEven(Math.abs(outW * Math.cos(rad)) + Math.abs(outH * Math.sin(rad)) + 2)
+      : outW;
+    const boxH = rotated
+      ? roundEven(Math.abs(outW * Math.sin(rad)) + Math.abs(outH * Math.cos(rad)) + 2)
+      : outH;
     return {
       outW,
       outH,
-      overlayX: Math.round(cx - outW / 2),
-      overlayY: Math.round(cy - outH / 2),
+      boxW,
+      boxH,
+      padX: Math.round((boxW - outW) / 2),
+      padY: Math.round((boxH - outH) / 2),
+      rotated,
+      overlayX: Math.round(cx - boxW / 2),
+      overlayY: Math.round(cy - boxH / 2),
+      effects,
     };
   };
 
   filterLines.push(`color=c=black:s=${width}x${height}:r=${num(fps)}:d=${num(duration)},format=yuv420p[base]`);
 
   /**
-   * Builds the per-clip video filter chain up to (but excluding) opacity/positioning.
+   * Rounded-corner + border filter stage for a clip box (outW×outH).
+   * Generates a rounded-rect luma mask via geq and merges it with `alphamerge`
+   * (corners become transparent); when borderWidth > 0 the border band is
+   * generated as a coloured RGBA ring via geq and overlaid on top.
+   */
+  const cornerStage = (
+    inputLabel: string,
+    cw: number,
+    ch: number,
+    radius: number,
+    bw: number,
+    borderColor: string,
+    streamDur: number,
+  ): string => {
+    const tag = nextFxLabel('fxc');
+    const [cr, cg, cb] = parseHexColor(borderColor, [255, 255, 255]);
+    const colorHex = `0x${[cr, cg, cb].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+    const cx = `(W-1)/2`;
+    const cy = `(H-1)/2`;
+    const dx = `max(abs(X-${cx})-(${num(cw / 2 - radius, 3)}),0)`;
+    const dy = `max(abs(Y-${cy})-(${num(ch / 2 - radius, 3)}),0)`;
+    const dist = `hypot(${dx},${dy})`;
+    if (radius <= 0.01) {
+      // Square corners, border only: coloured frame drawn inside the clip box.
+      const out = `${tag}bd`;
+      filterLines.push(
+        `[${inputLabel}]drawbox=x=0:y=0:w=iw:h=ih:color=${borderColor}:t=${num(bw, 3)}[${out}]`,
+      );
+      return out;
+    }
+    const maskLabel = `${tag}mk`;
+    const maskSrc = `${tag}ms`;
+    filterLines.push(
+      `color=c=black:s=${cw}x${ch}:r=${num(fps)}:d=${num(streamDur + 1)},format=gray,` +
+        `geq=lum='255*lt(${dist},${num(radius, 3)})'[${maskSrc}]`,
+    );
+    filterLines.push(`[${maskSrc}]null[${maskLabel}]`);
+    const alphaLabel = `${tag}al`;
+    filterLines.push(`[${inputLabel}][${maskLabel}]alphamerge[${alphaLabel}]`);
+    if (bw <= 0.01) return alphaLabel;
+    const ringLabel = `${tag}rg`;
+    filterLines.push(
+      `color=c=${colorHex}:s=${cw}x${ch}:r=${num(fps)}:d=${num(streamDur + 1)},format=rgba,` +
+        `geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':` +
+        `a='255*between(${dist},${num(radius - bw, 3)},${num(radius, 3)})'[${ringLabel}]`,
+    );
+    const outLabel = `${tag}cb`;
+    filterLines.push(
+      `[${alphaLabel}][${ringLabel}]overlay=0:0:shortest=1:format=auto[${outLabel}]`,
+    );
+    return outLabel;
+  };
+
+  /**
+   * Builds the per-clip video filter chain (crop -> colour -> scale ->
+   * corners/border -> rotate -> tpad -> fades) and returns its output label.
    * `inc` is the incoming crossfade length: the stream is extended by `inc` seconds
    * with a frozen last frame (tpad clone) and local effect times shift by `inc`.
    */
@@ -462,40 +541,103 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
     media: MediaAsset,
     inc: number,
     role: 'main' | 'overlay',
-  ): string => {
+  ): { inline?: string; label?: string; geometry: ReturnType<typeof geometryFor> } => {
     const geometry = geometryFor(clip, media);
+    const effects = geometry.effects;
     const isImage = media.kind === 'image';
     const speed = clipSpeed(clip);
+    const streamDur = clip.duration + inc;
     const parts: string[] = [];
-    parts.push(
-      !isImage && Math.abs(speed - 1) > 1e-6
-        ? `[${input.index}:v]setpts=(PTS-STARTPTS)/${num(speed)}`
-        : `[${input.index}:v]setpts=PTS-STARTPTS`,
-    );
+    const src = !isImage && Math.abs(speed - 1) > 1e-6
+      ? `[${input.index}:v]setpts=(PTS-STARTPTS)/${num(speed)}`
+      : `[${input.index}:v]setpts=PTS-STARTPTS`;
     parts.push(`trim=duration=${num(clip.duration)}`, 'setpts=PTS-STARTPTS');
+    // 1) Crop: remove fractions from each side of the source frame.
+    if (
+      effects.cropLeft > 0 ||
+      effects.cropRight > 0 ||
+      effects.cropTop > 0 ||
+      effects.cropBottom > 0
+    ) {
+      const cl = num(effects.cropLeft, 4);
+      const cr = num(effects.cropRight, 4);
+      const ct = num(effects.cropTop, 4);
+      const cb = num(effects.cropBottom, 4);
+      parts.push(
+        `crop=w=floor(iw*(1-${cl}-${cr})/2)*2:h=floor(ih*(1-${ct}-${cb})/2)*2:x=trunc(iw*${cl}):y=trunc(ih*${ct})`,
+      );
+    }
+    // 2) Colour adjust (eq): brightness, contrast, saturation.
+    if (
+      Math.abs(effects.brightness) > 1e-4 ||
+      Math.abs(effects.contrast - 1) > 1e-4 ||
+      Math.abs(effects.saturation - 1) > 1e-4
+    ) {
+      parts.push(
+        `eq=brightness=${num(effects.brightness, 4)}:contrast=${num(effects.contrast, 4)}:saturation=${num(effects.saturation, 4)}`,
+      );
+    }
+    // 3) Scale to the target clip box.
     parts.push(
       `scale=${geometry.outW}:${geometry.outH}:flags=bicubic`,
       'setsar=1',
       `fps=${num(fps)}`,
       'format=rgba',
     );
-    if (inc > 0) parts.push(`tpad=stop_mode=clone:stop_duration=${num(inc)}`);
+
+    // 4) Rounded corners + coloured border on the clip box.
+    const radius = Math.min(clamp(effects.cornerRadius, 0, 200) * factor, geometry.outW / 2, geometry.outH / 2);
+    const bw = Math.min(clamp(effects.borderWidth, 0, 20) * factor, geometry.outW / 2, geometry.outH / 2);
+    const needsCorners = radius > 0.01 || bw > 0.01;
+    // 5) Rotation (free angle): the clip box is padded into its bounding box
+    //    with transparent pixels and rotated with c=none. Transparent fill lets
+    //    V2 overlays show the lower track and V1 clips show the black canvas.
+    const rotated = geometry.rotated;
+    // Freeze tail for incoming crossfade + fades (same chain as before effects).
     const alpha = role === 'overlay';
     const fi = clipFadeIn(clip);
     const fo = clipFadeOut(clip);
-    if (alpha && inc > 0) parts.push(`fade=t=in:st=0:d=${num(inc)}:alpha=1`);
+    const tail: string[] = [];
+    if (inc > 0) tail.push(`tpad=stop_mode=clone:stop_duration=${num(inc)}`);
+    if (alpha && inc > 0) tail.push(`fade=t=in:st=0:d=${num(inc)}:alpha=1`);
     if (fi > 0) {
-      parts.push(
-        `fade=t=in:st=${num(inc)}:d=${num(fi)}${alpha ? ':alpha=1' : ':color=black'}`,
-      );
+      tail.push(`fade=t=in:st=${num(inc)}:d=${num(fi)}${alpha ? ':alpha=1' : ':color=black'}`);
     }
     if (fo > 0) {
-      parts.push(
+      tail.push(
         `fade=t=out:st=${num(inc + clip.duration - fo)}:d=${num(fo)}${alpha ? ':alpha=1' : ':color=black'}`,
       );
     }
-    return parts.join(',');
+
+    if (!needsCorners && !rotated) {
+      // Common path: return the inline chain prefix (unchanged shape, callers
+      // append opacity/positioning on the same filter line).
+      if (tail.length) parts.push(...tail);
+      return { inline: `${src},${parts.join(',')}`, geometry };
+    }
+
+    let cur = nextFxLabel('fxv');
+    filterLines.push(`${src},${parts.join(',')}[${cur}]`);
+    if (needsCorners) {
+      cur = cornerStage(cur, geometry.outW, geometry.outH, radius, bw, effects.borderColor, streamDur);
+    }
+    if (rotated) {
+      const angle = (effects.rotation * Math.PI) / 180;
+      const rotLabel = nextFxLabel('fxr');
+      filterLines.push(
+        `[${cur}]pad=${geometry.boxW}:${geometry.boxH}:${geometry.padX}:${geometry.padY}:color=black@0,` +
+          `format=rgba,rotate=a=${num(angle, 6)}:ow=iw:oh=ih:c=none[${rotLabel}]`,
+      );
+      cur = rotLabel;
+    }
+    if (tail.length) {
+      const outLabel = nextFxLabel('fxo');
+      filterLines.push(`[${cur}]${tail.join(',')}[${outLabel}]`);
+      cur = outLabel;
+    }
+    return { label: cur, geometry };
   };
+
 
   let currentVideo = 'base';
   let videoLabelIndex = 0;
@@ -516,13 +658,18 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
       const input = inputMap.get(clip.id)!;
       const inc = incomingTransitionDuration(project, clip);
       const streamDur = clip.duration + inc;
+      const built = videoBaseChain(input, clip, input.media, inc, 'main');
       const clipLabel = nextFxLabel('fxc');
-      filterLines.push(`${videoBaseChain(input, clip, input.media, inc, 'main')}[${clipLabel}]`);
+      if (built.inline !== undefined) {
+        filterLines.push(`${built.inline}[${clipLabel}]`);
+      } else {
+        filterLines.push(`[${built.label}]null[${clipLabel}]`);
+      }
       const bgLabel = nextFxLabel('fxbg');
       filterLines.push(
         `color=c=black@0:s=${width}x${height}:r=${num(fps)}:d=${num(streamDur)},format=rgba[${bgLabel}]`,
       );
-      const geometry = geometryFor(clip, input.media);
+      const geometry = built.geometry;
       const layLabel = nextFxLabel('fxly');
       filterLines.push(
         `[${bgLabel}][${clipLabel}]overlay=x=${geometry.overlayX}:y=${geometry.overlayY}:shortest=1:format=auto[${layLabel}]`,
@@ -563,14 +710,16 @@ export function buildExportGraph(project: Project, opts: BuildExportOptions): Ex
       if (mainRunIds.has(clip.id)) continue;
       const input = inputMap.get(clip.id)!;
       const inc = incomingTransitionDuration(project, clip);
-      const geometry = geometryFor(clip, input.media);
+      const built = videoBaseChain(input, clip, input.media, inc, role);
+      const geometry = built.geometry;
       const opacity = clamp(clip.opacity, 0, 1);
       const localLabel = `vc${videoLabelIndex}`;
       videoLabelIndex += 1;
       const clipDur = Math.max(0.001, clip.duration);
       const streamStart = clip.start - inc;
+      const chainPrefix = built.inline !== undefined ? `${built.inline},` : `[${built.label}]`;
       filterLines.push(
-        `${videoBaseChain(input, clip, input.media, inc, role)},colorchannelmixer=aa=${num(opacity)},` +
+        `${chainPrefix}colorchannelmixer=aa=${num(opacity)},` +
           `setpts=PTS+${num(streamStart)}/TB[${localLabel}]`,
       );
 

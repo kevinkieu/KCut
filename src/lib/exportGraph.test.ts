@@ -534,3 +534,95 @@ describe('slice 2B: speed, fades and transitions in export graph', () => {
     expect(fc).toContain('adelay=1000:all=1');
   });
 });
+
+describe('clip effects in export graph', () => {
+  it('emits crop/eq/rotate/corner mask filters only when effects are set', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 3 }));
+    p = withClip(
+      p,
+      clip({
+        mediaId: 'm-ov',
+        trackId: 'V2',
+        start: 0.5,
+        duration: 1.5,
+        sourceIn: 0.5,
+        sourceOut: 2,
+        scale: 0.4,
+        x: 400,
+        y: -200,
+        cropLeft: 0.1,
+        cropRight: 0.1,
+        cropTop: 0.05,
+        cropBottom: 0.05,
+        rotation: 10,
+        brightness: 0.1,
+        contrast: 1.2,
+        saturation: 0,
+        cornerRadius: 40,
+        borderWidth: 4,
+        borderColor: '#ffffff',
+      }),
+    );
+    const fc = graph(p).filterComplex;
+    expect(fc).toContain('crop=w=floor(iw*(1-0.1-0.1)/2)*2:h=floor(ih*(1-0.05-0.05)/2)*2:x=trunc(iw*0.1):y=trunc(ih*0.05)');
+    expect(fc).toContain('eq=brightness=0.1:contrast=1.2:saturation=0');
+    expect(fc).toContain('alphamerge');
+    expect(fc).toContain('geq=lum=');
+    expect(fc).toContain('rotate=a=');
+    expect(fc).toContain('pad=');
+    expect(fc).toContain("a='255*between(hypot(");
+    // Scale box shrinks by crop: 1280x720 fit -> overlay media aspect 16:9 on 16:9 canvas
+    // fitW=1920 fitH=1080 => cropX 0.8 cropY 0.9 scale 0.4 => 614x398 (even).
+    expect(fc).toMatch(/scale=6\d\d:3\d\d:flags=bicubic/);
+  });
+
+  it('omits effect filters when defaults are used', () => {
+    let p = baseProject();
+    p = withClip(p, clip({ mediaId: 'm-a', trackId: 'V1', start: 0, duration: 2 }));
+    p = withClip(p, clip({ mediaId: 'm-ov', trackId: 'V2', start: 0, duration: 2 }));
+    const fc = graph(p).filterComplex;
+    expect(fc).not.toContain('crop=');
+    expect(fc).not.toContain('eq=');
+    expect(fc).not.toContain('alphamerge');
+    expect(fc).not.toContain('rotate=');
+    expect(fc).not.toContain('geq=');
+    expect(fc).not.toContain('drawbox=');
+  });
+
+  it('uses drawbox for a square border without corner radius', () => {
+    let p = baseProject();
+    p = withClip(
+      p,
+      clip({
+        mediaId: 'm-a',
+        trackId: 'V1',
+        start: 0,
+        duration: 2,
+        borderWidth: 4,
+        borderColor: '#ff0000',
+      }),
+    );
+    const fc = graph(p).filterComplex;
+    expect(fc).toContain('drawbox=x=0:y=0:w=iw:h=ih:color=#ff0000');
+    expect(fc).not.toContain('alphamerge');
+  });
+
+  it('applies effects to still images too', () => {
+    let p = baseProject();
+    p = withClip(
+      p,
+      clip({
+        mediaId: 'm-img',
+        trackId: 'V1',
+        start: 0,
+        duration: 2,
+        saturation: 0,
+        cornerRadius: 50,
+      }),
+    );
+    const fc = graph(p).filterComplex;
+    expect(fc).toContain('eq=brightness=0:contrast=1:saturation=0');
+    expect(fc).toContain('alphamerge');
+  });
+});

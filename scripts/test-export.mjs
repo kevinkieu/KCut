@@ -406,4 +406,138 @@ if (!(cDiffExp < 12 && cDiffExp < cDiffWrong)) {
 }
 pass(`0.5x speed clip samples source at half speed (diff ${cDiffExp.toFixed(2)} < ${cDiffWrong.toFixed(2)})`);
 
+
+// =====================================================================
+// Clip effects E2E: rounded-corner PiP with border, rotation and grayscale.
+// =====================================================================
+function makeEffectsProject(withPip) {
+  const ts = new Date().toISOString();
+  const media = [
+    { id: 'm-main-b', path: mainB, name: 'main-b.mp4', kind: 'video', duration: 10, width: 1920, height: 1080, hasAudio: true },
+    { id: 'm-overlay', path: overlay, name: 'overlay.mp4', kind: 'video', duration: 10, width: 1280, height: 720, hasAudio: true },
+  ];
+  const clips = [
+    { id: 'v1', kind: 'media', mediaId: 'm-main-b', trackId: 'V1', start: 0, duration: 2, sourceIn: 0, sourceOut: 2, volume: 1, opacity: 1, scale: 1, x: 0, y: 0 },
+  ];
+  if (withPip) {
+    clips.push({
+      id: 'pip', kind: 'media', mediaId: 'm-overlay', trackId: 'V2', start: 0, duration: 1.5,
+      sourceIn: 0.5, sourceOut: 2, volume: 0, opacity: 1, scale: 0.35, x: 0, y: 0,
+      rotation: 10, saturation: 0, cornerRadius: 40, borderWidth: 4, borderColor: '#ffffff',
+    });
+  }
+  return {
+    schemaVersion: 2, id: 'proj-fx', name: 'Effects E2E', createdAt: ts, updatedAt: ts,
+    canvas: { width: 1920, height: 1080, fps: 30 }, media,
+    tracks: [
+      { id: 'T1', kind: 'text', name: 'T1', locked: false, muted: false },
+      { id: 'V2', kind: 'video', name: 'V2', locked: false, muted: false },
+      { id: 'V1', kind: 'video', name: 'V1', locked: false, muted: false },
+      { id: 'A1', kind: 'audio', name: 'A1', locked: false, muted: false },
+    ],
+    clips,
+  };
+}
+const fxProject = makeEffectsProject(true);
+const fxControl = makeEffectsProject(false);
+const fxGraph = buildExportGraph(fxProject, { preset: '1080p', encoder: 'libx264' });
+const fxFc = fxGraph.filterComplex;
+if (!fxFc.includes('alphamerge')) fail('effects graph missing alphamerge corner mask');
+if (!fxFc.includes('rotate=a=')) fail('effects graph missing rotate filter');
+if (!fxFc.includes('saturation=0')) fail('effects graph missing eq saturation=0');
+if (!fxFc.includes('between(hypot(')) fail('effects graph missing border ring mask');
+pass('effects graph: crop/eq/alphamerge/rotate/border mask present');
+const outFx = path.join(samples, 'test-export-fx.mp4');
+const outFxCtrl = path.join(samples, 'test-export-fx-control.mp4');
+const expFx = run(FFMPEG, [...fxGraph.args, outFx], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+if (expFx.status !== 0) {
+  console.error((expFx.stderr || '').slice(-4000));
+  fail(`effects FFmpeg export failed with status ${expFx.status}`);
+}
+const fxCtrlGraph = buildExportGraph(fxControl, { preset: '1080p', encoder: 'libx264' });
+const expFxCtrl = run(FFMPEG, [...fxCtrlGraph.args, outFxCtrl], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+if (expFxCtrl.status !== 0) {
+  console.error((expFxCtrl.stderr || '').slice(-4000));
+  fail(`effects control export failed with status ${expFxCtrl.status}`);
+}
+pass('effects export + V1-only control completed');
+
+const fxFrame = extractFrame(0.5, outFx);
+const ctrlFrame = extractFrame(0.5, outFxCtrl);
+function px(buf, x, y) {
+  const i = (Math.round(y) * WIDTH + Math.round(x)) * 3;
+  return [buf[i], buf[i + 1], buf[i + 2]];
+}
+function avgPx(buf, x, y, rad = 1) {
+  let r = 0, g = 0, b = 0, n = 0;
+  for (let yy = Math.round(y) - rad; yy <= Math.round(y) + rad; yy++) {
+    for (let xx = Math.round(x) - rad; xx <= Math.round(x) + rad; xx++) {
+      if (xx < 0 || yy < 0 || xx >= WIDTH || yy >= HEIGHT) continue;
+      const c = px(buf, xx, yy);
+      r += c[0]; g += c[1]; b += c[2]; n++;
+    }
+  }
+  return [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
+}
+// Geometry matching exportGraph for the PiP clip: fit 1920x1080, scale 0.35, rotation 10.
+const fxRad = (10 * Math.PI) / 180;
+const clipW = Math.round((1920 * 0.35) / 2) * 2; // 672
+const clipH = Math.round((1080 * 0.35) / 2) * 2; // 378
+const cx = 960, cy = 540;
+function clipToScreen(lx, ly) {
+  const dx = lx - clipW / 2;
+  const dy = ly - clipH / 2;
+  return [cx + dx * Math.cos(fxRad) - dy * Math.sin(fxRad), cy + dx * Math.sin(fxRad) + dy * Math.cos(fxRad)];
+}
+// Local point near the top-left corner: outside the rounded radius (40px) => V1 shows through.
+const [cutX, cutY] = clipToScreen(8, 8);
+const cutPx = avgPx(fxFrame.buf, cutX, cutY, 1);
+const cutRef = avgPx(ctrlFrame.buf, cutX, cutY, 1);
+const cutDiff = Math.max(...cutPx.map((v, i) => Math.abs(v - cutRef[i])));
+// Bounding-box corner: outside the rotated clip => V1 background.
+const bboxCx = Math.round(960 - 365 + 4), bboxCy = Math.round(540 - 246 + 4);
+const bboxPx = avgPx(fxFrame.buf, bboxCx, bboxCy, 2);
+const bboxRef = avgPx(ctrlFrame.buf, bboxCx, bboxCy, 2);
+const bboxDiff = Math.max(...bboxPx.map((v, i) => Math.abs(v - bboxRef[i])));
+// Border band pixel: just inside the left edge at mid-height (border 4px => x≈2).
+const [bdX, bdY] = clipToScreen(2, clipH / 2);
+const borderPx = avgPx(fxFrame.buf, bdX, bdY, 1);
+// Count near-white border pixels across the frame.
+let whiteCount = 0;
+for (let y = 250; y < 830; y += 2) {
+  for (let x = 560; x < 1360; x += 2) {
+    const c = px(fxFrame.buf, x, y);
+    if (c[0] > 200 && c[1] > 200 && c[2] > 200) whiteCount++;
+  }
+}
+// Interior grayscale: sample a grid well inside the PiP.
+let maxChroma = 0, sumChroma = 0, graySamples = 0;
+for (let ly = 90; ly <= clipH - 90; ly += 30) {
+  for (let lx = 90; lx <= clipW - 90; lx += 30) {
+    const [sx, sy] = clipToScreen(lx, ly);
+    const c = avgPx(fxFrame.buf, sx, sy, 1);
+    const chroma = Math.max(Math.abs(c[0] - c[1]), Math.abs(c[1] - c[2]), Math.abs(c[0] - c[2]));
+    maxChroma = Math.max(maxChroma, chroma);
+    sumChroma += chroma;
+    graySamples++;
+  }
+}
+console.log(
+  `FX pixels: rounded-cut @(${cutX.toFixed(1)},${cutY.toFixed(1)})=rgb(${cutPx.join(',')}) vs V1 rgb(${cutRef.join(',')}) diff=${cutDiff}; ` +
+    `bbox-corner=rgb(${bboxPx.join(',')}) vs V1 rgb(${bboxRef.join(',')}) diff=${bboxDiff}; ` +
+    `border=rgb(${borderPx.join(',')}); whiteSamples=${whiteCount}; ` +
+    `interior chroma max=${maxChroma} mean=${(sumChroma / graySamples).toFixed(2)} over ${graySamples} samples`,
+);
+if (cutDiff > 30) fail(`rounded-corner cut does not show V1 background (diff=${cutDiff})`);
+pass(`rounded corner cut shows V1 background (pixel diff=${cutDiff})`);
+if (bboxDiff > 30) fail(`rotated bbox corner does not show V1 background (diff=${bboxDiff})`);
+pass(`rotated corner shows V1 background (pixel diff=${bboxDiff})`);
+if (!(borderPx[0] > 190 && borderPx[1] > 190 && borderPx[2] > 190)) {
+  fail(`border pixel is not near white (rgb ${borderPx.join(',')})`);
+}
+if (whiteCount < 200) fail(`too few near-white border pixels (${whiteCount})`);
+pass(`white border visible (rgb ${borderPx.join(',')}, white samples=${whiteCount})`);
+if (maxChroma > 18) fail(`PiP interior is not grayscale (max chroma=${maxChroma})`);
+pass(`PiP interior is grayscale (max chroma=${maxChroma}, mean=${(sumChroma / graySamples).toFixed(2)})`);
+
 console.log('EXPORT E2E: PASS');

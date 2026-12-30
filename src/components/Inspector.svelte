@@ -129,6 +129,47 @@
     if (v === null) return resetInput(e, clip.transitionToNext ?? 0);
     editor.updateClipProps(clip.id, { transitionToNext: v });
   }
+
+  type EffectNumKey =
+    | 'cropLeft'
+    | 'cropRight'
+    | 'cropTop'
+    | 'cropBottom'
+    | 'rotation'
+    | 'brightness'
+    | 'contrast'
+    | 'saturation'
+    | 'cornerRadius'
+    | 'borderWidth';
+
+  let fx = $derived(clip && !isText ? P.clipEffects(clip) : P.DEFAULT_CLIP_EFFECTS);
+
+  function onEffect(e: Event, key: EffectNumKey, percent = false) {
+    if (!clip) return;
+    const v = num(e);
+    if (v === null) {
+      const cur = fx[key];
+      resetInput(e, percent ? cur * 100 : cur);
+      return;
+    }
+    const value = percent ? v / 100 : v;
+    editor.updateClipProps(clip.id, { [key]: value });
+  }
+
+  function onBorderColor(e: Event) {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { borderColor: (e.currentTarget as HTMLInputElement).value });
+  }
+
+  function setRotation(value: number) {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { rotation: value });
+  }
+
+  function resetEffects() {
+    if (!clip) return;
+    editor.updateClipProps(clip.id, { ...P.DEFAULT_CLIP_EFFECTS });
+  }
 </script>
 
 <section class="inspector">
@@ -273,6 +314,79 @@
         </div>
         <p class="note">X/Y tính từ tâm canvas; dương sang phải / xuống dưới.</p>
       </div>
+
+      {#if track?.kind === 'video' && media && media.kind !== 'audio'}
+        <div class="group">
+          <h3>Hiệu ứng</h3>
+          <div class="fx-grid">
+            <div class="fx-row">
+              <span class="fx-label">Cắt trái (%)</span>
+              <input type="range" min="0" max="45" step="1" value={Number((fx.cropLeft * 100).toFixed(1))} oninput={(e) => onEffect(e, 'cropLeft', true)} aria-label="Cắt trái" />
+              <input type="number" min="0" max="45" step="1" value={Number((fx.cropLeft * 100).toFixed(1))} onchange={(e) => onEffect(e, 'cropLeft', true)} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Cắt phải (%)</span>
+              <input type="range" min="0" max="45" step="1" value={Number((fx.cropRight * 100).toFixed(1))} oninput={(e) => onEffect(e, 'cropRight', true)} aria-label="Cắt phải" />
+              <input type="number" min="0" max="45" step="1" value={Number((fx.cropRight * 100).toFixed(1))} onchange={(e) => onEffect(e, 'cropRight', true)} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Cắt trên (%)</span>
+              <input type="range" min="0" max="45" step="1" value={Number((fx.cropTop * 100).toFixed(1))} oninput={(e) => onEffect(e, 'cropTop', true)} aria-label="Cắt trên" />
+              <input type="number" min="0" max="45" step="1" value={Number((fx.cropTop * 100).toFixed(1))} onchange={(e) => onEffect(e, 'cropTop', true)} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Cắt dưới (%)</span>
+              <input type="range" min="0" max="45" step="1" value={Number((fx.cropBottom * 100).toFixed(1))} oninput={(e) => onEffect(e, 'cropBottom', true)} aria-label="Cắt dưới" />
+              <input type="number" min="0" max="45" step="1" value={Number((fx.cropBottom * 100).toFixed(1))} onchange={(e) => onEffect(e, 'cropBottom', true)} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Xoay (độ)</span>
+              <input type="range" min="-180" max="180" step="1" value={Number(fx.rotation.toFixed(1))} oninput={(e) => onEffect(e, 'rotation')} aria-label="Xoay" />
+              <input type="number" min="-180" max="180" step="1" value={Number(fx.rotation.toFixed(1))} onchange={(e) => onEffect(e, 'rotation')} />
+            </div>
+            <div class="preset-row fx-buttons">
+              {#each [0, 90, 180, -90] as deg}
+                <button class={Math.abs(fx.rotation - deg) < 0.01 ? 'on' : ''} onclick={() => setRotation(deg)} title={`Xoay ${deg}°`}>{deg}°</button>
+              {/each}
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Sáng</span>
+              <input type="range" min="-0.5" max="0.5" step="0.01" value={Number(fx.brightness.toFixed(2))} oninput={(e) => onEffect(e, 'brightness')} aria-label="Sáng" />
+              <input type="number" min="-0.5" max="0.5" step="0.01" value={Number(fx.brightness.toFixed(2))} onchange={(e) => onEffect(e, 'brightness')} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Tương phản</span>
+              <input type="range" min="0.5" max="1.5" step="0.01" value={Number(fx.contrast.toFixed(2))} oninput={(e) => onEffect(e, 'contrast')} aria-label="Tương phản" />
+              <input type="number" min="0.5" max="1.5" step="0.01" value={Number(fx.contrast.toFixed(2))} onchange={(e) => onEffect(e, 'contrast')} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Bão hòa</span>
+              <input type="range" min="0" max="2" step="0.01" value={Number(fx.saturation.toFixed(2))} oninput={(e) => onEffect(e, 'saturation')} aria-label="Bão hòa" />
+              <input type="number" min="0" max="2" step="0.01" value={Number(fx.saturation.toFixed(2))} onchange={(e) => onEffect(e, 'saturation')} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Bo góc (px)</span>
+              <input type="range" min="0" max="200" step="1" value={Number(fx.cornerRadius.toFixed(0))} oninput={(e) => onEffect(e, 'cornerRadius')} aria-label="Bo góc" />
+              <input type="number" min="0" max="200" step="1" value={Number(fx.cornerRadius.toFixed(0))} onchange={(e) => onEffect(e, 'cornerRadius')} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Viền (px)</span>
+              <input type="range" min="0" max="20" step="1" value={Number(fx.borderWidth.toFixed(0))} oninput={(e) => onEffect(e, 'borderWidth')} aria-label="Viền" />
+              <input type="number" min="0" max="20" step="1" value={Number(fx.borderWidth.toFixed(0))} onchange={(e) => onEffect(e, 'borderWidth')} />
+            </div>
+            <div class="fx-row">
+              <span class="fx-label">Màu viền</span>
+              <input type="color" value={fx.borderColor} oninput={onBorderColor} aria-label="Màu viền" />
+            </div>
+          </div>
+          <div class="style-row">
+            <button onclick={resetEffects} title="Xóa mọi hiệu ứng clip">Đặt lại hiệu ứng</button>
+          </div>
+          <p class="note">
+            Cắt, xoay, chỉnh màu và bo góc + viền được áp dụng cho clip video/ảnh trên cả xem trước và xuất video.
+          </p>
+        </div>
+      {/if}
 
       <div class="group">
         <h3>Âm thanh</h3>
@@ -538,6 +652,36 @@
   }
   .note.ok { color: #6ee7b7; }
   .note.warn { color: #fbbf24; }
+  .fx-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .fx-row {
+    display: grid;
+    grid-template-columns: 82px 1fr 58px;
+    align-items: center;
+    gap: 6px;
+    font-size: 10px;
+    color: #8b99ad;
+  }
+  .fx-label { white-space: nowrap; }
+  .fx-row input[type='number'] { padding: 3px 4px; }
+  .fx-row input[type='range'] {
+    width: 100%;
+    accent-color: #3b82f6;
+  }
+  .fx-buttons { margin-top: 0; }
+  .fx-buttons button {
+    flex: 1 1 auto;
+    font-size: 10px;
+    padding: 3px 4px;
+  }
+  .fx-buttons button.on {
+    border-color: #3b82f6;
+    background: #1d3a63;
+    color: #bfdbfe;
+  }
   .preset-col {
     display: flex;
     flex-direction: column;
